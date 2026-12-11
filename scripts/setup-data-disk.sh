@@ -7,6 +7,14 @@
 #   sudo setup-data-disk.sh --dry-run   show what attaching would do, change nothing
 #   sudo setup-data-disk.sh --status    show whether a data disk is attached
 #   sudo setup-data-disk.sh --detach    copy the data back to the system disk and release the disk
+#
+# Encryption (attach only; asked interactively if neither flag is given):
+#   --encrypt                     LUKS2-encrypt the disk; the key file lives on the OS disk
+#   --no-encrypt                  plain ext4, do not ask
+#   --allow-unencrypted-keystore  accept storing the key on an OS disk that is not encrypted
+#   --recovery-passphrase-file F  add a recovery passphrase read from F (unattended use)
+#
+# Other options:
 #   --checksum         verify copies by checksum rather than size and mtime (slower, thorough)
 #   --allow-removable  also offer removable disks (USB sticks, card readers)
 #   --yes              do not ask before --detach (attach always needs the typed disk name)
@@ -16,12 +24,13 @@
 # not swap, not held by another device, not read-only, at least 1 GiB.
 #
 # Attach, with Peergos stopped:
-#   GPT + one partition + ext4 (label peergos-data) -> copy the existing data -> verify the copy
-#   -> keep the old directory as PEERGOS_PATH.pre-disk-<timestamp> -> fstab entry by UUID
-#   (nofail, so a missing disk never blocks boot) -> mount -> systemd drop-in with
-#   RequiresMountsFor= so Peergos cannot start on the bare mount point -> start Peergos.
+#   GPT + one partition -> [LUKS2 + key file + crypttab entry] -> ext4 (label peergos-data)
+#   -> copy the existing data -> verify the copy -> keep the old directory as
+#   PEERGOS_PATH.pre-disk-<timestamp> -> fstab entry by UUID (nofail, so a missing disk never
+#   blocks boot) -> mount -> systemd drop-in with RequiresMountsFor= so Peergos cannot start
+#   on the bare mount point -> start Peergos.
 # Any failure before the end puts everything back as it was (the disk is left formatted).
-# --detach is the way back. It never wipes the disk.
+# --detach is the way back. It never wipes the disk, and never deletes a key.
 set -euo pipefail
 SCRIPT_NAME=setup-data-disk
 # shellcheck source=../lib/common.sh
@@ -31,18 +40,25 @@ load_config
 
 # Overridable so the script can be tested without touching the real system files.
 FSTAB="${FSTAB_FILE:-/etc/fstab}"
+CRYPTTAB="${CRYPTTAB_FILE:-/etc/crypttab}"
+KEYS_DIR="${KEYS_DIR:-/etc/cryptsetup-keys.d}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 DROPIN="$SYSTEMD_DIR/$SERVICE_NAME.service.d/data-disk.conf"
 STATE="$STATE_DIR/data-disk.state"
 LABEL="peergos-data"
+MAPPER="$SERVICE_NAME-data"
+KEYFILE="$KEYS_DIR/$MAPPER.key"
 MARKER="# peergos-manager data disk for $PEERGOS_PATH (managed by setup-data-disk.sh)"
 MOUNT_OPTS="defaults,noatime,nofail,x-systemd.device-timeout=30s"
+CRYPT_OPTS="luks,nofail"
 MIN_BYTES=$((1024 ** 3))
 MARGIN=$((1024 ** 3))
+MIN_PASSPHRASE=12
 DISK_TYPES=" disk "
 [[ ${PGM_ALLOW_LOOP:-} == 1 ]] && DISK_TYPES=" disk loop "   # test hook: loop devices as disks
 
 MODE=attach DRY=0 DEVICE="" CONFIRM="" CHECKSUM=0 ALLOW_RM=0 YES=0
+ENCRYPT="" ALLOW_PLAIN_KEYSTORE=0 RECOVERY_FILE="" RECOVERY=""
 while (($#)); do
   case "$1" in
     --list) MODE=list ;;
@@ -51,10 +67,14 @@ while (($#)); do
     --dry-run) DRY=1 ;;
     --device) DEVICE="${2:?--device needs a path}"; shift ;;
     --confirm) CONFIRM="${2:?--confirm needs the disk name}"; shift ;;
+    --encrypt) ENCRYPT=1 ;;
+    --no-encrypt) ENCRYPT=0 ;;
+    --allow-unencrypted-keystore) ALLOW_PLAIN_KEYSTORE=1 ;;
+    --recovery-passphrase-file) RECOVERY_FILE="${2:?--recovery-passphrase-file needs a path}"; shift ;;
     --checksum) CHECKSUM=1 ;;
     --allow-removable) ALLOW_RM=1 ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
   shift
@@ -64,17 +84,40 @@ done
 fail_point() { if [[ ${PGM_TEST_FAIL_AT:-} == "$1" ]]; then die "test failure injected at $1"; fi; }
 
 human() { numfmt --to=iec --suffix=B "$1"; }
+yesno() { local a; read -rp "$1 [$( [[ $2 == Y ]] && echo Y/n || echo y/N )]: " a; a=${a:-$2}; [[ $a =~ ^[Yy] ]]; }
+
+apt_get_install() { # waits for unattended-upgrades instead of failing on the dpkg lock
+  DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y "$@" >/dev/null
+}
 
 need_tools() {
-  local t missing=()
+  local t missing=() pkgs=()
   for t in "$@"; do command -v "$t" >/dev/null || missing+=("$t"); done
   ((${#missing[@]} == 0)) && return 0
-  if [[ " ${missing[*]} " == *" rsync "* ]] && command -v apt-get >/dev/null && ((!DRY)) && [[ $MODE != list ]]; then
-    log "Installing rsync"
-    DEBIAN_FRONTEND=noninteractive apt-get install -y rsync >/dev/null
+  for t in "${missing[@]}"; do
+    case "$t" in rsync) pkgs+=(rsync) ;; cryptsetup) pkgs+=(cryptsetup-bin) ;; esac
+  done
+  if ((${#pkgs[@]} == ${#missing[@]})) && ((DRY)); then
+    log "Would install ${pkgs[*]}"; return 0
+  fi
+  if ((${#pkgs[@]} == ${#missing[@]})) && command -v apt-get >/dev/null && [[ $MODE != list ]]; then
+    log "Installing ${pkgs[*]}"
+    apt_get_install "${pkgs[@]}"
     need_tools "$@"; return
   fi
   die "Missing tools: ${missing[*]}"
+}
+
+# /etc/crypttab is processed at boot by systemd-cryptsetup-generator, which Ubuntu ships in
+# its own package.
+need_crypttab_support() {
+  local g
+  for g in /usr/lib/systemd/system-generators/systemd-cryptsetup-generator /lib/systemd/system-generators/systemd-cryptsetup-generator; do
+    [[ -x $g ]] && return 0
+  done
+  ((DRY)) && { log "Would install systemd-cryptsetup (needed to unlock the disk at boot)"; return 0; }
+  log "Installing systemd-cryptsetup (unlocks the disk at boot from /etc/crypttab)"
+  apt_get_install systemd-cryptsetup || die "Could not install systemd-cryptsetup; the disk could not be unlocked at boot"
 }
 
 work="$(mktemp -d)"
@@ -142,9 +185,114 @@ print_list() {
   echo >&2
 }
 
+# ------------------------------------------------------------------ where would the key live?
+
+# Prints "encrypted:<device>", "plain:<device>" or "unknown:<source>" for the filesystem that
+# holds KEYS_DIR. Walks the device's parents (lsblk -s), so LUKS under LVM, RAID or a
+# partition is found as well as LUKS directly under the filesystem.
+keystore_state() {
+  local dir=$KEYS_DIR src types
+  while [[ ! -d $dir && $dir != / ]]; do dir="$(dirname "$dir")"; done
+  src="$(findmnt -nvo SOURCE -T "$dir" 2>/dev/null || true)"
+  if [[ -z $src || ! -b $src ]]; then printf 'unknown:%s' "${src:-?}"; return; fi
+  types=$'\n'"$(lsblk -snro TYPE "$src" 2>/dev/null || true)"$'\n'
+  if [[ $types == *$'\n'crypt$'\n'* ]]; then printf 'encrypted:%s' "$src"; else printf 'plain:%s' "$src"; fi
+}
+
+keystore_summary() {
+  local ks; ks="$(keystore_state)"
+  case "$ks" in
+    encrypted:*) printf '%s is on %s, which is LUKS-encrypted' "$KEYS_DIR" "${ks#*:}" ;;
+    plain:*) printf '%s is on %s, which is NOT encrypted' "$KEYS_DIR" "${ks#*:}" ;;
+    *) printf 'could not tell whether %s (on %s) is encrypted' "$KEYS_DIR" "${ks#*:}" ;;
+  esac
+}
+
+warn_plain_keystore() {
+  cat >&2 <<EOF
+
+  WARNING: the key would be stored where it is not protected by encryption.
+    $(keystore_summary).
+
+  Anyone who has this machine, or just its OS disk, could read the key and unlock the data disk.
+  What encryption still gives you then: the data disk ON ITS OWN is unreadable, which helps if
+  it is removed, stolen without the OS disk, returned under warranty or thrown away.
+  Peergos already encrypts file contents before they reach this server, so LUKS mainly adds
+  protection for what the server stores itself (its config, databases and keys).
+  To protect against someone taking the whole machine, the OS disk needs encrypting too.
+
+EOF
+}
+
+# Decide whether to encrypt, check the key store, and gather a recovery passphrase.
+decide_encryption() {
+  if [[ -z $ENCRYPT ]]; then
+    if [[ -t 0 ]]; then
+      echo >&2
+      echo "  Optional: encrypt the data disk with LUKS. The key is kept on the OS disk so it unlocks at boot." >&2
+      echo "  Key storage: $(keystore_summary)." >&2
+      if yesno "Encrypt the data disk?" N; then ENCRYPT=1; else ENCRYPT=0; fi
+    else
+      ENCRYPT=0
+    fi
+  fi
+  ((ENCRYPT)) || return 0
+
+  need_tools cryptsetup
+  need_crypttab_support
+  [[ -e $KEYFILE ]] && die "A key file already exists at $KEYFILE (from an earlier data disk?). It may be the only way to read that disk, so it is never overwritten. Move it somewhere safe first."
+  [[ -e /dev/mapper/$MAPPER ]] && die "/dev/mapper/$MAPPER already exists. Close it first (cryptsetup close $MAPPER) if it is not in use."
+  if awk -v n="$MAPPER" '!/^[[:space:]]*#/ && $1 == n { f = 1 } END { exit !f }' "$CRYPTTAB" 2>/dev/null; then
+    die "$CRYPTTAB already has an entry named $MAPPER. Refusing to add a second one."
+  fi
+
+  case "$(keystore_state)" in
+    encrypted:*) log "Key storage: $(keystore_summary). Good." ;;
+    *)
+      warn_plain_keystore
+      if ((ALLOW_PLAIN_KEYSTORE)); then
+        log "Continuing because --allow-unencrypted-keystore was given."
+      elif [[ -t 0 ]]; then
+        yesno "Store the key on this unencrypted OS disk anyway?" N || die "Nothing was changed. Re-run with --no-encrypt, or encrypt the OS disk first."
+      else
+        die "Nothing was changed. The key store is not encrypted; add --allow-unencrypted-keystore to accept that."
+      fi
+      ;;
+  esac
+
+  if [[ -n $RECOVERY_FILE ]]; then
+    [[ -r $RECOVERY_FILE ]] || die "Cannot read $RECOVERY_FILE"
+    RECOVERY="$(<"$RECOVERY_FILE")"   # trailing newline stripped, as it would be when typed
+  elif ((!DRY)) && [[ -t 0 ]]; then
+    cat >&2 <<EOF
+
+  A recovery passphrase is a second way to unlock the disk. Without one, the key file on the
+  OS disk is the ONLY key: if the OS disk dies or is reinstalled, the data disk can never be
+  read again. Keep the passphrase somewhere safe away from this machine.
+
+EOF
+    if yesno "Add a recovery passphrase? (strongly recommended)" Y; then
+      local p1 p2
+      while true; do
+        read -rsp "Recovery passphrase (at least $MIN_PASSPHRASE characters): " p1; echo >&2
+        if ((${#p1} < MIN_PASSPHRASE)); then echo "  Too short." >&2; continue; fi
+        read -rsp "Repeat it: " p2; echo >&2
+        [[ $p1 == "$p2" ]] && break
+        echo "  They did not match. Try again." >&2
+      done
+      RECOVERY=$p1
+    fi
+  fi
+  if [[ -n $RECOVERY ]] && ((${#RECOVERY} < MIN_PASSPHRASE)); then die "The recovery passphrase must be at least $MIN_PASSPHRASE characters"; fi
+  if [[ -z $RECOVERY ]] && ((!DRY)); then
+    log "WARNING: no recovery passphrase. Copy $KEYFILE somewhere safe OFF this machine once attached, or the data is lost with the OS disk."
+  fi
+}
+
 # ------------------------------------------------------------------ current state
 
-attached_uuid() { [[ -r $STATE ]] && (source "$STATE"; printf '%s' "${UUID:-}") || true; }
+state_get() { [[ -r $STATE ]] && (source "$STATE"; printf '%s' "${!1:-}") || true; }
+attached_uuid() { state_get UUID; }
 mounted_source() { findmnt -n -o SOURCE --mountpoint "$PEERGOS_PATH" 2>/dev/null || true; }
 mounted_uuid() {
   local src; src="$(mounted_source)"
@@ -153,7 +301,7 @@ mounted_uuid() {
 fstab_has_entry() { awk -v p="$PEERGOS_PATH" '!/^[[:space:]]*#/ && $2 == p { found = 1 } END { exit !found }' "$FSTAB"; }
 data_bytes() { if [[ -d $1 ]]; then du -sb --exclude=lost+found "$1" | cut -f1; else echo 0; fi; }
 
-# ------------------------------------------------------------------ service, copy, fstab helpers
+# ------------------------------------------------------------------ service, copy, tab-file helpers
 
 STOPPED=0
 stop_service() {
@@ -182,18 +330,31 @@ copy_and_verify() { # <src> <dst>  copy, then prove nothing differs
   log "Copy verified ($( ((CHECKSUM)) && echo checksums || echo 'sizes and timestamps'))"
 }
 
-FSTAB_BAK=""
-backup_fstab() {
+backup_file() { # <file> -> prints backup path
+  local b
   install -d -m 700 "$STATE_DIR/backups/files"
-  FSTAB_BAK="$STATE_DIR/backups/files/fstab.$(timestamp)"
-  cp -a -- "$FSTAB" "$FSTAB_BAK"
+  b="$STATE_DIR/backups/files/$(basename "$1").$(timestamp)"
+  cp -a -- "$1" "$b"
+  printf '%s' "$b"
 }
-replace_fstab() { # <new-content-file>  atomic swap preserving ownership and mode
-  local tmp; tmp="$(mktemp "$FSTAB.XXXXXX")"
-  cat "$1" >"$tmp"
-  chmod --reference="$FSTAB" "$tmp"; chown --reference="$FSTAB" "$tmp"
-  mv -f "$tmp" "$FSTAB"
+replace_file() { # <target> <new-content-file>  atomic swap preserving ownership and mode
+  local tmp; tmp="$(mktemp "$1.XXXXXX")"
+  cat "$2" >"$tmp"
+  chmod --reference="$1" "$tmp"; chown --reference="$1" "$tmp"
+  mv -f "$tmp" "$1"
 }
+append_managed() { # <tab-file> <line>  append the marker comment and line, keeping a newline before
+  cp "$1" "$work/tab.new"
+  if [[ -s $1 && $(tail -c1 "$1" | wc -l) -eq 0 ]]; then echo >>"$work/tab.new"; fi
+  printf '%s\n%s\n' "$MARKER" "$2" >>"$work/tab.new"
+  replace_file "$1" "$work/tab.new"
+}
+remove_managed() { # <tab-file> <field1> <field2>  drop the marker and the line whose first two fields match
+  awk -v m="$MARKER" -v a="$2" -v b="$3" '$0 == m { next } $1 == a && $2 == b { next } { print }' "$1" >"$work/tab.new"
+  replace_file "$1" "$work/tab.new"
+}
+
+FSTAB_BAK=""
 fstab_add() { # <uuid>
   local line="UUID=$1 $PEERGOS_PATH ext4 $MOUNT_OPTS 0 2"
   printf '%s\n' "$line" >"$work/one.tab"
@@ -201,19 +362,50 @@ fstab_add() { # <uuid>
     sed 's/^/  findmnt: /' "$work/verify.log" >&2
     die "The new fstab entry failed verification"
   fi
-  backup_fstab
-  cp "$FSTAB" "$work/fstab.new"
-  if [[ -s $FSTAB && $(tail -c1 "$FSTAB" | wc -l) -eq 0 ]]; then echo >>"$work/fstab.new"; fi
-  printf '%s\n%s\n' "$MARKER" "$line" >>"$work/fstab.new"
-  replace_fstab "$work/fstab.new"
+  FSTAB_BAK="$(backup_file "$FSTAB")"
+  append_managed "$FSTAB" "$line"
   log "Added to $FSTAB: $line   (backup: $FSTAB_BAK)"
 }
 fstab_remove() { # <uuid>
-  backup_fstab
-  awk -v m="$MARKER" -v s="UUID=$1" -v p="$PEERGOS_PATH" '$0 == m { next } $1 == s && $2 == p { next } { print }' \
-    "$FSTAB" >"$work/fstab.new"
-  replace_fstab "$work/fstab.new"
+  FSTAB_BAK="$(backup_file "$FSTAB")"
+  remove_managed "$FSTAB" "UUID=$1" "$PEERGOS_PATH"
   log "Removed the data-disk entry from $FSTAB   (backup: $FSTAB_BAK)"
+}
+
+CRYPTTAB_BAK="" CRYPTTAB_MADE=0
+crypttab_add() { # <luks-uuid>
+  local line="$MAPPER UUID=$1 $KEYFILE $CRYPT_OPTS"
+  if [[ -e $CRYPTTAB ]]; then
+    CRYPTTAB_BAK="$(backup_file "$CRYPTTAB")"
+  else
+    install -m 644 /dev/null "$CRYPTTAB"; CRYPTTAB_MADE=1
+  fi
+  append_managed "$CRYPTTAB" "$line"
+  log "Added to $CRYPTTAB: $line"
+}
+crypttab_remove() { # <luks-uuid>
+  [[ -e $CRYPTTAB ]] || return 0
+  CRYPTTAB_BAK="$(backup_file "$CRYPTTAB")"
+  remove_managed "$CRYPTTAB" "$MAPPER" "UUID=$1"
+  log "Removed the data-disk entry from $CRYPTTAB   (backup: $CRYPTTAB_BAK)"
+  # If attach created the file and nothing else has been added since, remove it again.
+  if [[ "$(state_get CRYPTTAB_CREATED)" == 1 && -z "$(tr -d '[:space:]' <"$CRYPTTAB")" ]]; then
+    rm -f "$CRYPTTAB"; log "Removed $CRYPTTAB (attach had created it)"
+  fi
+}
+restore_crypttab() {
+  if [[ -n $CRYPTTAB_BAK ]]; then cp -a -- "$CRYPTTAB_BAK" "$CRYPTTAB"; log "Restored $CRYPTTAB"
+  elif ((CRYPTTAB_MADE)); then rm -f "$CRYPTTAB"; fi
+}
+
+# Keys are never deleted: one put aside here may be the only way to read a disk.
+set_key_aside() { # <reason>
+  [[ -e $KEYFILE ]] || return 0
+  local dest
+  install -d -m 700 "$STATE_DIR/backups/keys"
+  dest="$STATE_DIR/backups/keys/$(basename "$KEYFILE").$(timestamp)-$1"
+  mv -- "$KEYFILE" "$dest"
+  log "Key file moved to $dest (kept: it unlocks that disk)"
 }
 
 write_dropin() {
@@ -234,6 +426,7 @@ do_list() {
   else
     log "No spare disks. A disk must be completely blank to be offered; wipe one yourself with 'wipefs -a /dev/X' only if you are sure."
   fi
+  log "If you choose encryption, the key would be stored in $KEYS_DIR: $(keystore_summary)."
 }
 
 do_status() {
@@ -242,20 +435,29 @@ do_status() {
     log "No data disk attached. $PEERGOS_PATH lives on $(df --output=source "$(dirname "$PEERGOS_PATH")" | tail -n1)."
     return 0
   fi
-  # shellcheck disable=SC1090
-  (source "$STATE"; log "Data disk attached on ${ATTACHED:-?}: ${DEVICE_ID:-?} (UUID $UUID)")
+  log "Data disk attached on $(state_get ATTACHED): $(state_get DEVICE_ID) (filesystem UUID $uuid)"
+  if [[ "$(state_get ENCRYPTED)" == 1 ]]; then
+    log "Encryption: LUKS2 (UUID $(state_get LUKS_UUID)), unlocked as /dev/mapper/$(state_get MAPPER) with $(state_get KEYFILE)"
+    [[ -r "$(state_get KEYFILE)" ]] || log "WARNING: the key file $(state_get KEYFILE) is missing, so the disk will not unlock at boot"
+    log "Key storage: $(keystore_summary)"
+    log "Recovery passphrase: $( [[ "$(state_get RECOVERY)" == 1 ]] && echo yes || echo 'NO. Keep a copy of the key file off this machine')"
+    log "LUKS header backup: $(state_get HEADER_BACKUP)"
+  else
+    log "Encryption: none"
+  fi
   if [[ "$(mounted_uuid)" == "$uuid" ]]; then
     findmnt -o SOURCE,FSTYPE,SIZE,USED,AVAIL,USE% --mountpoint "$PEERGOS_PATH" >&2
   else
     log "WARNING: it is NOT mounted at $PEERGOS_PATH, so $SERVICE_NAME will refuse to start. Is the disk connected? Try: sudo mount $PEERGOS_PATH"
   fi
-  [[ -f $DROPIN ]] && log "Start guard: $DROPIN" || log "WARNING: start guard $DROPIN is missing"
-  local prev; prev="$(source "$STATE"; printf '%s' "${PREVIOUS_DIR:-}")"
+  if [[ -f $DROPIN ]]; then log "Start guard: $DROPIN"; else log "WARNING: start guard $DROPIN is missing"; fi
+  local prev; prev="$(state_get PREVIOUS_DIR)"
   if [[ -n $prev && -d $prev ]]; then log "Pre-disk copy still on the system disk: $prev ($(human "$(data_bytes "$prev")")). Delete it when you are happy."; fi
 }
 
 # ---- attach
 STAGE="" STAGED=0 MOVED="" MADE_MP=0 IMMUTABLE=0 MOUNTED=0 DROPIN_MADE=0 UNITS_CHANGED=0 DONE=0 DEV=""
+KEY_MADE=0 OPENED=0
 cleanup_attach() {
   rm -rf "$work"
   ((DONE)) && return 0
@@ -265,6 +467,9 @@ cleanup_attach() {
   if ((DROPIN_MADE)); then rm -f "$DROPIN"; rmdir "$(dirname "$DROPIN")" 2>/dev/null || true; fi
   if ((MOUNTED)); then umount "$PEERGOS_PATH" || log "COULD NOT unmount $PEERGOS_PATH"; fi
   if [[ -n $FSTAB_BAK ]]; then cp -a -- "$FSTAB_BAK" "$FSTAB"; log "Restored $FSTAB"; fi
+  if ((OPENED)); then cryptsetup close "$MAPPER" || log "COULD NOT close /dev/mapper/$MAPPER"; fi
+  restore_crypttab
+  if ((KEY_MADE)); then set_key_aside unused-after-failed-attach || true; fi
   if ((IMMUTABLE)); then chattr -i "$PEERGOS_PATH" || true; fi
   if ((MADE_MP)); then rmdir "$PEERGOS_PATH" || log "COULD NOT remove the new mount point $PEERGOS_PATH"; fi
   if [[ -n $MOVED ]]; then mv -- "$MOVED" "$PEERGOS_PATH" && log "Restored $PEERGOS_PATH"; fi
@@ -307,11 +512,18 @@ do_attach() {
   local need; need="$(data_bytes "$PEERGOS_PATH")"
   ((need + MARGIN < size)) || die "$DEV ($(human "$size")) is too small for the existing data ($(human "$need")) plus 1 GiB headroom"
 
+  decide_encryption
+  local enc_line="none (plain ext4)"
+  if ((ENCRYPT)); then
+    enc_line="LUKS2, key $KEYFILE"$'\n'"                 key storage: $(keystore_summary)"$'\n'"                 recovery passphrase: $( [[ -n $RECOVERY ]] && echo yes || { ((DRY)) && echo 'asked when run for real' || echo NO; })"
+  fi
+
   cat >&2 <<EOF
 
   Disk:          $DEV  ($id)
   Size:          $(human "$size")   ${D_DESC[$idx]}
-  Will be:       ERASED, then GPT + one ext4 partition labelled $LABEL
+  Will be:       ERASED, then GPT + one partition labelled $LABEL
+  Encryption:    $enc_line
   Mounted at:    $PEERGOS_PATH  (fstab by UUID, nofail)
   Data to copy:  $(human "$need") from the current $PEERGOS_PATH
   Old data kept: $PEERGOS_PATH.pre-disk-<timestamp>  (delete it yourself when happy)
@@ -334,7 +546,7 @@ EOF
   trap 'exit 130' INT
   trap 'exit 143' TERM HUP
 
-  # 1. Partition and format. The disk was blank, so this destroys nothing.
+  # 1. Partition. The disk was blank, so this destroys nothing.
   log "Partitioning $DEV"
   printf 'label: gpt\n,,L\n' | sfdisk --quiet "$DEV"
   udevadm settle 2>/dev/null || true
@@ -345,24 +557,53 @@ EOF
     sleep 0.5
   done
   [[ -n $part && -b $part ]] || die "The new partition on $DEV did not appear"
-  log "Creating ext4 on $part"
-  mkfs.ext4 -q -F -L "$LABEL" -m 1 "$part"
+
+  # 2. Optional LUKS layer.
+  local fsdev=$part luks_uuid="" header_bak=""
+  if ((ENCRYPT)); then
+    log "Creating key file $KEYFILE"
+    install -d -m 700 "$KEYS_DIR"
+    (umask 077; head -c 4096 /dev/urandom >"$KEYFILE"); KEY_MADE=1
+    chmod 400 "$KEYFILE"
+    log "Creating LUKS2 container on $part"
+    cryptsetup luksFormat --batch-mode --type luks2 --label "$LABEL" --key-file "$KEYFILE" "$part"
+    cryptsetup open --test-passphrase --key-file "$KEYFILE" "$part" || die "The new key file does not unlock $part"
+    if [[ -n $RECOVERY ]]; then
+      printf '%s' "$RECOVERY" | cryptsetup luksAddKey --batch-mode --key-file "$KEYFILE" "$part" /dev/stdin
+      printf '%s' "$RECOVERY" | cryptsetup open --test-passphrase --key-file - "$part" ||
+        die "The recovery passphrase does not unlock $part"
+      log "Recovery passphrase added and tested"
+    fi
+    luks_uuid="$(cryptsetup luksUUID "$part")"
+    install -d -m 700 "$STATE_DIR/backups"
+    header_bak="$STATE_DIR/backups/luks-header-$luks_uuid.img"
+    cryptsetup luksHeaderBackup "$part" --header-backup-file "$header_bak"
+    chmod 400 "$header_bak"
+    log "LUKS header backed up to $header_bak"
+    cryptsetup open --key-file "$KEYFILE" "$part" "$MAPPER"; OPENED=1
+    fsdev="/dev/mapper/$MAPPER"
+    crypttab_add "$luks_uuid"
+    fail_point after-luks
+  fi
+
+  log "Creating ext4 on $fsdev"
+  mkfs.ext4 -q -F -L "$LABEL" -m 1 "$fsdev"
   udevadm settle 2>/dev/null || true
-  local new_uuid; new_uuid="$(blkid -s UUID -o value "$part")"
-  [[ -n $new_uuid ]] || die "Could not read the UUID of $part"
+  local new_uuid; new_uuid="$(blkid -s UUID -o value "$fsdev")"
+  [[ -n $new_uuid ]] || die "Could not read the filesystem UUID of $fsdev"
   fail_point after-mkfs
 
-  # 2. Copy the data across with Peergos stopped.
+  # 3. Copy the data across with Peergos stopped.
   STAGE="$STATE_DIR/mnt-new"
   install -d -m 700 "$STAGE"
-  mount "$part" "$STAGE"; STAGED=1
+  mount "$fsdev" "$STAGE"; STAGED=1
   chown "$PEERGOS_USER:$PEERGOS_USER" "$STAGE"; chmod 750 "$STAGE"
   stop_service
   if [[ -d $PEERGOS_PATH ]]; then copy_and_verify "$PEERGOS_PATH" "$STAGE"; fi
   fail_point after-copy
   umount "$STAGE"; STAGED=0; rmdir "$STAGE"; STAGE=""
 
-  # 3. Keep the old directory; create an immutable mount point in its place.
+  # 4. Keep the old directory; create an immutable mount point in its place.
   if [[ -e $PEERGOS_PATH ]]; then
     MOVED="$PEERGOS_PATH.pre-disk-$(timestamp)"
     mv -- "$PEERGOS_PATH" "$MOVED"
@@ -372,36 +613,56 @@ EOF
   if chattr +i "$PEERGOS_PATH" 2>/dev/null; then IMMUTABLE=1
   else log "Note: could not make the bare mount point immutable here; the systemd start guard still applies"; fi
 
-  # 4. fstab, mount, start guard.
+  # 5. fstab, mount, start guard.
   fstab_add "$new_uuid"
   fail_point after-fstab
   systemctl daemon-reload; UNITS_CHANGED=1
+  if ((ENCRYPT)) && [[ -d /run/systemd/generator && $SYSTEMD_DIR == /etc/systemd/system ]]; then
+    [[ -e "/run/systemd/generator/systemd-cryptsetup@$(systemd-escape "$MAPPER").service" ]] ||
+      log "WARNING: systemd did not generate an unlock unit for $MAPPER from $CRYPTTAB; check it before rebooting"
+  fi
   mount -T "$FSTAB" "$PEERGOS_PATH"; MOUNTED=1
   [[ "$(mounted_uuid)" == "$new_uuid" ]] || die "$PEERGOS_PATH did not mount the new filesystem"
   write_dropin; DROPIN_MADE=1
   systemctl daemon-reload
   fail_point after-mount
 
-  # 5. Record and finish.
-  printf 'UUID=%q\nDEVICE=%q\nDEVICE_ID=%q\nATTACHED=%q\nPREVIOUS_DIR=%q\n' \
-    "$new_uuid" "$DEV" "$id" "$(date -R)" "$MOVED" >"$STATE"
+  # 6. Record and finish.
+  {
+    printf 'UUID=%q\nDEVICE=%q\nDEVICE_ID=%q\nATTACHED=%q\nPREVIOUS_DIR=%q\n' "$new_uuid" "$DEV" "$id" "$(date -R)" "$MOVED"
+    printf 'ENCRYPTED=%q\n' "$ENCRYPT"
+    if ((ENCRYPT)); then
+      printf 'LUKS_UUID=%q\nMAPPER=%q\nKEYFILE=%q\nHEADER_BACKUP=%q\nRECOVERY=%q\nCRYPTTAB_CREATED=%q\n' \
+        "$luks_uuid" "$MAPPER" "$KEYFILE" "$header_bak" "$([[ -n $RECOVERY ]] && echo 1 || echo 0)" "$CRYPTTAB_MADE"
+    fi
+  } >"$STATE"
   DONE=1
   start_again
-  log "Done. $PEERGOS_PATH is now on $id ($(human "$size"))."
+  log "Done. $PEERGOS_PATH is now on $id ($(human "$size"))$( ((ENCRYPT)) && echo ', LUKS-encrypted')."
   [[ -n $MOVED ]] && log "The old copy is still at $MOVED. Delete it once Peergos is happy: sudo rm -rf '$MOVED'"
+  if ((ENCRYPT)); then
+    log "Keep copies of $KEYFILE and $header_bak somewhere safe OFF this machine."
+    [[ -n $RECOVERY ]] || log "There is NO recovery passphrase: without that key file the disk can never be read."
+  fi
   log "Undo at any time: sudo $0 --detach"
 }
 
 # ---- detach
-COPY="" UNMOUNTED=0 FSTAB_CHANGED=0 DROPIN_BAK="" MP_REMOVED=0 DUUID=""
+COPY="" UNMOUNTED=0 FSTAB_CHANGED=0 DROPIN_BAK="" MP_REMOVED=0 DUUID="" CLOSED=0
 cleanup_detach() {
   rm -rf "$work"
   ((DONE)) && return 0
   log "Detach did not complete. Restoring the previous state."
   if ((MP_REMOVED)); then install -d -m 755 "$PEERGOS_PATH"; chattr +i "$PEERGOS_PATH" 2>/dev/null || true; fi
   if ((FSTAB_CHANGED)) && [[ -n $FSTAB_BAK ]]; then cp -a -- "$FSTAB_BAK" "$FSTAB"; log "Restored $FSTAB"; fi
+  restore_crypttab
   if [[ -n $DROPIN_BAK ]]; then install -d -m 755 "$(dirname "$DROPIN")"; cp -a -- "$DROPIN_BAK" "$DROPIN"; fi
   systemctl daemon-reload || true
+  if ((CLOSED)); then
+    local luks_dev; luks_dev="$(blkid -U "$(state_get LUKS_UUID)" 2>/dev/null || true)"
+    cryptsetup open --key-file "$(state_get KEYFILE)" "$luks_dev" "$(state_get MAPPER)" && log "Re-opened the encrypted disk" ||
+      log "COULD NOT re-open the encrypted disk"
+  fi
   if ((UNMOUNTED)); then mount -T "$FSTAB" "$PEERGOS_PATH" && log "Re-mounted the data disk" || log "COULD NOT re-mount $PEERGOS_PATH"; fi
   # The partial copy duplicates data that is still safely on the disk.
   [[ -n $COPY && -d $COPY ]] && rm -rf -- "$COPY"
@@ -413,6 +674,8 @@ do_detach() {
   DUUID="$(attached_uuid)"
   if [[ -z $DUUID ]]; then log "No data disk is attached. Nothing to do."; exit 0; fi
   [[ "$(mounted_uuid)" == "$DUUID" ]] || die "The data disk (UUID $DUUID) is not mounted at $PEERGOS_PATH, so its data cannot be copied back. Connect it and run: sudo mount $PEERGOS_PATH"
+  local encrypted; encrypted="$(state_get ENCRYPTED)"
+  [[ $encrypted == 1 ]] && need_tools cryptsetup
 
   local need avail parent; parent="$(dirname "$PEERGOS_PATH")"
   need="$(data_bytes "$PEERGOS_PATH")"
@@ -422,16 +685,15 @@ do_detach() {
   cat >&2 <<EOF
 
   Copy back:     $(human "$need") from the data disk to the system disk ($parent)
-  Then:          unmount, remove the fstab entry and the start guard
-  The disk:      left as it is, data intact (never wiped)
+  Then:          unmount$( [[ $encrypted == 1 ]] && echo ', lock the LUKS container') and remove the fstab$( [[ $encrypted == 1 ]] && echo ' and crypttab') entries and the start guard
+  The disk:      left as it is, data intact (never wiped)$( [[ $encrypted == 1 ]] && printf '\n  The key:       kept, moved to %s/backups/keys/' "$STATE_DIR")
   Peergos:       stopped during the copy, started again afterwards
 
 EOF
   if ((DRY)); then log "DRY RUN: nothing was changed."; exit 0; fi
   if ((!YES)); then
     [[ -t 0 ]] || die "Confirmation needed: add --yes"
-    local a; read -rp "Detach the data disk? [y/N]: " a
-    [[ $a =~ ^[Yy] ]] || { log "Nothing was changed."; exit 0; }
+    yesno "Detach the data disk?" N || { log "Nothing was changed."; exit 0; }
   fi
 
   acquire_lock
@@ -446,11 +708,13 @@ EOF
   fail_point after-copy-back
 
   umount "$PEERGOS_PATH"; UNMOUNTED=1
+  if [[ $encrypted == 1 ]]; then
+    cryptsetup close "$(state_get MAPPER)"; CLOSED=1
+    crypttab_remove "$(state_get LUKS_UUID)"
+  fi
   fstab_remove "$DUUID"; FSTAB_CHANGED=1
   if [[ -f $DROPIN ]]; then
-    install -d -m 700 "$STATE_DIR/backups/files"
-    DROPIN_BAK="$STATE_DIR/backups/files/data-disk.conf.$(timestamp)"
-    cp -a -- "$DROPIN" "$DROPIN_BAK"
+    DROPIN_BAK="$(backup_file "$DROPIN")"
     rm -f "$DROPIN"; rmdir "$(dirname "$DROPIN")" 2>/dev/null || true
   fi
   systemctl daemon-reload
@@ -460,11 +724,12 @@ EOF
   rmdir "$PEERGOS_PATH"; MP_REMOVED=1
   mv -- "$COPY" "$PEERGOS_PATH"; COPY=""
   DONE=1
+  [[ $encrypted == 1 ]] && { set_key_aside "detached-luks-$(state_get LUKS_UUID)" || true; }
   install -d -m 700 "$STATE_DIR/backups"
   mv -f -- "$STATE" "$STATE_DIR/backups/data-disk.state.$(timestamp)" || true
   start_again
   log "Detached. $PEERGOS_PATH is back on the system disk."
-  log "The disk (UUID $DUUID) was not wiped and still holds a copy. To reuse it as a fresh data disk: sudo wipefs -a <disk>, then run this script again."
+  log "The disk (filesystem UUID $DUUID) was not wiped and still holds a copy. To reuse it as a fresh data disk: sudo wipefs -a <disk>, then run this script again."
 }
 
 case "$MODE" in
