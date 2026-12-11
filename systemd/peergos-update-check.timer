@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic Peergos release check
+
+[Timer]
+OnCalendar=@CHECK_SCHEDULE@
+RandomizedDelaySec=30min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

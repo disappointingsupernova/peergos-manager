@@ -1,0 +1,9 @@
+[Unit]
+Description=Check for a new Peergos release and send an email (does not update)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PEERGOS_MANAGER_CONF=@CONFIG_FILE@
+ExecStart=@MANAGER_DIR@/scripts/check-updates.sh --quiet
