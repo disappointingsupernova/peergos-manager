@@ -82,6 +82,11 @@ if ((USER_RM)) && id "$PEERGOS_USER" &>/dev/null; then
   log "Removed user $PEERGOS_USER (files untouched; re-run install.sh to recreate)"
 fi
 
+if [[ -r $STATE_DIR/data-disk.state ]]; then
+  log "NOTE: the data disk stays mounted at $PEERGOS_PATH (fstab entry and start guard kept, so your data is untouched)."
+  log "      To move the data back to the system disk and release the disk first: sudo $SRC/scripts/setup-data-disk.sh --detach"
+fi
+
 kept="state ($STATE_DIR)"
 ((JARS)) || kept+=", jars ($INSTALL_DIR)"
 ((CONF)) || kept+=", config ($CONFIG_FILE)"
