@@ -81,7 +81,7 @@ owned_by_us "$AVAIL" || die "$AVAIL exists but was not created by peergos-manage
 if ! command -v nginx >/dev/null; then
   log "nginx is not installed"
   command -v apt-get >/dev/null || die "Install nginx with your package manager, then re-run"
-  run env DEBIAN_FRONTEND=noninteractive apt-get install -y nginx
+  run env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y nginx
   ((DRY)) && log "DRY RUN: would continue once nginx is installed"
 fi
 [[ -d $NGINX_CONF_DIR/sites-available || $DRY -eq 1 ]] || die "Expected the Debian/Ubuntu nginx layout ($NGINX_CONF_DIR/sites-available)"

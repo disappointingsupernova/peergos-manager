@@ -20,7 +20,9 @@ fail() { printf '  [FAIL] %s\n' "$*"; FAILED=1; }
 apt_install() {
   [[ $EUID -eq 0 ]] || die "Installing packages requires root"
   command -v apt-get >/dev/null || return 1
-  apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y "$@"
+  # Wait for unattended-upgrades rather than failing straight away on the dpkg lock.
+  apt-get -o DPkg::Lock::Timeout=300 update -qq &&
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y "$@"
 }
 
 echo "Operating system"
