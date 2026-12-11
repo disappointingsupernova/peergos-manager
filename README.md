@@ -8,6 +8,7 @@ It will:
 - walk you through the settings that matter (email, SMTP server, public domain) with an interactive wizard;
 - install Peergos as a hardened systemd service running as its own user;
 - optionally set up **nginx** as a TLS reverse proxy, and set it up again whenever your certificates change;
+- optionally find a **spare disk** and move the Peergos data onto it, with a single command to move it back;
 - check GitHub once a day for new releases and **email you** when one appears, without ever updating on its own;
 - let you update or roll back by hand with one command, with checksum verification, a data backup and automatic rollback if the new version fails to start.
 
@@ -30,13 +31,14 @@ The Peergos self-hosting guide is at <https://book.peergos.org/features/self.htm
 6. [Public access with nginx and TLS](#public-access-with-nginx-and-tls)
 7. [Updates and update notices](#updates-and-update-notices)
 8. [Rolling back and backups](#rolling-back-and-backups)
-9. [Day-to-day commands](#day-to-day-commands)
-10. [Configuration reference](#configuration-reference)
-11. [Safety nets](#safety-nets)
-12. [Uninstalling](#uninstalling)
-13. [Where everything lives](#where-everything-lives)
-14. [Troubleshooting](#troubleshooting)
-15. [Testing status and known limitations](#testing-status-and-known-limitations)
+9. [A dedicated data disk](#a-dedicated-data-disk)
+10. [Day-to-day commands](#day-to-day-commands)
+11. [Configuration reference](#configuration-reference)
+12. [Safety nets](#safety-nets)
+13. [Uninstalling](#uninstalling)
+14. [Where everything lives](#where-everything-lives)
+15. [Troubleshooting](#troubleshooting)
+16. [Testing status and known limitations](#testing-status-and-known-limitations)
 
 ---
 
@@ -74,7 +76,7 @@ Peergos runs from a symlink, `/opt/peergos/Peergos.jar`, that points at a versio
 | Ubuntu with systemd | Written for and tested on Ubuntu 26.04. Earlier releases work if they can supply Java 25 |
 | `sudo` | For installing, configuring and updating |
 | Java 25 or newer | Installed for you as `openjdk-25-jre-headless`. If an older Java is the default, a Java 25 under `/usr/lib/jvm` is found and used |
-| `curl`, `jq`, `flock`, `sha256sum`, `openssl` | Installed for you |
+| `curl`, `jq`, `flock`, `sha256sum`, `openssl`, `rsync` | Installed for you |
 | 2 CPU cores, 2 GiB RAM | Peergos's recommendation. Less produces a warning, not a failure |
 | Inbound **TCP and UDP 4001** | Open this on your router. If `ufw` is active, `sudo ufw allow 4001` |
 | A way to send email | An SMTP account (no extra software needed) or a local mail program |
@@ -382,6 +384,108 @@ That data backup is a **best-effort safety net**, not a backup strategy:
 
 For anything you cannot afford to lose, back up `/var/lib/peergos` properly yourself, or use S3-compatible storage or Postgres with their own backups.
 
+## A dedicated data disk
+
+If the host has a spare disk, you can give it to Peergos so its data lives apart from the operating system. This is optional, and it can be undone at any time.
+
+### Finding spare disks
+
+```bash
+sudo /opt/peergos-manager/scripts/setup-data-disk.sh --list
+```
+
+This only reads. It lists every disk and either marks it **SPARE** or says why it is not:
+
+```
+  #   DEVICE              SIZE  MODEL / SERIAL / BUS                   STATUS
+  1   /dev/sdb           2.0TB  WDC WD20EFRX 1234ABCD sata             SPARE
+  -   /dev/sda           240GB  Samsung SSD 870 5678EFGH sata          not spare: has 3 partition(s)
+  -   /dev/sdc           1.0TB  ST1000DM003 9999 usb                   not spare: removable (see --allow-removable)
+```
+
+Because attaching a disk **erases it**, a disk is only offered when it looks completely unused:
+
+- no partitions and no partition table;
+- no filesystem, RAID, LVM or other signature (checked with `wipefs`);
+- not mounted and not used as swap;
+- not held by another device, such as LVM or md RAID;
+- not read-only and at least 1 GiB;
+- not removable, unless you pass `--allow-removable`.
+
+A disk you have used before will be refused. If you are certain it holds nothing you need, clear it yourself with `sudo wipefs -a /dev/sdX`. The script never does that for you.
+
+### Attaching a disk
+
+```bash
+sudo setup-data-disk.sh --dry-run    # choose a disk and see the plan, without changing anything
+sudo setup-data-disk.sh              # choose a disk, then type its name (for example sdb) to confirm
+```
+
+You pick a number from the list, check the summary, and confirm by **typing the disk's name**. A simple "y" is not enough for something that erases a disk. For automation, use `--device /dev/disk/by-id/... --confirm sdb`. The confirmation name must match the disk, or nothing happens.
+
+```mermaid
+flowchart TD
+    a(["setup-data-disk.sh"]) --> already{"already<br/>attached?"}
+    already -->|yes| noop(["nothing to do"])
+    already -->|no| pick["list disks, choose a SPARE one"]
+    pick --> confirm{"disk name<br/>typed exactly?"}
+    confirm -->|no| none(["nothing changed"])
+    confirm -->|yes| fmt["GPT + one partition<br/>ext4 labelled peergos-data"]
+    fmt --> stop["stop Peergos"] --> copy["copy the data to the new disk<br/>and verify the copy"]
+    copy --> keep["keep the old directory as<br/>/var/lib/peergos.pre-disk-TIMESTAMP"]
+    keep --> mp["create an immutable empty mount point"]
+    mp --> fstab["add an fstab entry by UUID (nofail)"]
+    fstab --> mount["mount the disk"]
+    mount --> guard["systemd drop-in:<br/>RequiresMountsFor=/var/lib/peergos"]
+    guard --> start(["start Peergos"])
+    copy -. "any failure" .-> rb["undo every step<br/>original data back in place"]
+    fstab -. "any failure" .-> rb
+    mount -. "any failure" .-> rb
+    guard -. "any failure" .-> rb
+```
+
+The safety nets are designed so a disk problem cannot quietly cost you data:
+
+- **Verified copy.** Peergos is stopped, the data is copied with `rsync` (permissions, ownership, ACLs, extended attributes and hard links preserved), and a second pass confirms nothing differs. Add `--checksum` to compare file contents as well, which is slower.
+- **Old data kept.** The original directory stays on the system disk as `/var/lib/peergos.pre-disk-TIMESTAMP`. Delete it yourself once you are happy.
+- **Boot never hangs.** The fstab entry uses the filesystem UUID with `nofail` and a 30-second timeout, so a missing or failed disk cannot stop the host booting.
+- **Peergos never starts on the bare directory.** If the disk is missing, Peergos could otherwise start on the empty directory underneath and write a fresh, empty node to the system disk. Two guards stop that: a systemd drop-in with `RequiresMountsFor=`, so the service refuses to start without the mount, and the bare mount point is made immutable, so nothing can write into it.
+- **Full rollback.** A failure at any step before the end undoes everything: the drop-in, the mount, the fstab entry (restored from a backup), and the original directory. Peergos is then restarted. The disk is left formatted but unused, and the message tells you how to wipe it if you want to try again.
+- **The fstab entry is checked first.** It is verified with `findmnt --verify` before it is written.
+- **Safe to re-run.** Running it again once attached reports "already attached". It refuses to touch a mount point or fstab entry for the data directory that it did not create.
+
+### Checking on it
+
+```bash
+sudo setup-data-disk.sh --status
+```
+
+This shows the disk, its free space, whether the start guard is in place, and whether the pre-disk copy is still on the system disk. `status.sh` also shows a one-line summary, and says clearly if the disk is recorded but **not mounted**, which is the state where Peergos will refuse to start.
+
+### Moving the data back
+
+```bash
+sudo setup-data-disk.sh --detach
+```
+
+```mermaid
+flowchart LR
+    s(["--detach"]) --> stop["stop Peergos"] --> copy["copy the data back to the<br/>system disk and verify"]
+    copy --> um["unmount, remove the fstab entry<br/>and the start guard"]
+    um --> swap["put the copy in place<br/>at /var/lib/peergos"]
+    swap --> start(["start Peergos"])
+    copy -. "any failure" .-> rb["remount the disk, restore fstab<br/>and the guard, discard the partial copy"]
+    um -. "any failure" .-> rb
+```
+
+Detaching first checks the system disk has room. The data disk itself is **never wiped**; it keeps a copy of your data. Use it as a fresh data disk again by wiping it with `wipefs -a` and attaching it. Running `--detach` when no disk is attached does nothing.
+
+### Things to know
+
+- Only one data disk is supported, formatted as ext4, and mounted directly at `PEERGOS_PATH`.
+- `uninstall.sh` leaves the data disk mounted, so your data stays put. Run `--detach` first if you want the disk released.
+- A separate disk is not a backup. It protects the operating system from a full data disk, and makes the data easy to move, but a failing disk still loses data. Keep proper backups.
+
 ## Day-to-day commands
 
 The scripts live in `/opt/peergos-manager/scripts/`.
@@ -400,6 +504,10 @@ The scripts live in `/opt/peergos-manager/scripts/`.
 | Roll back | `sudo update.sh --rollback` |
 | Set up or refresh nginx (for example after new certificates) | `sudo setup-nginx.sh` |
 | Preview nginx changes | `sudo setup-nginx.sh --dry-run` |
+| List disks and find spare ones | `sudo setup-data-disk.sh --list` |
+| Move the data onto a spare disk | `sudo setup-data-disk.sh` |
+| Data disk state | `sudo setup-data-disk.sh --status` |
+| Move the data back to the system disk | `sudo setup-data-disk.sh --detach` |
 | Check requirements | `check-requirements.sh` |
 | Install missing requirements | `sudo check-requirements.sh --install` |
 | Restart Peergos | `sudo systemctl restart peergos` |
@@ -484,6 +592,9 @@ The four directories are validated on every run. They must be plain absolute pat
 | Invalid value given to `configure.sh` | Previous config restored automatically |
 | nginx rejects a new config | Previous site restored, nginx not reloaded |
 | Someone else's nginx site at the same path | Left alone unless `--force` |
+| Choosing a disk that is in use | Only completely blank disks are offered; attaching needs the disk name typed exactly |
+| Data disk missing at boot | `nofail` lets the host boot; `RequiresMountsFor=` and an immutable mount point stop Peergos starting on the bare directory |
+| Attaching or detaching fails part-way | Every step is undone and the original data is back in place |
 | Placeholder `you@example.com` left in the config | Treated as "email not configured"; nothing is sent to it |
 | GitHub unreachable for days | One email saying the checker is failing |
 | `install.sh` run again | Config never overwritten; files replaced only if different, with backups; a running service is not restarted |
@@ -498,7 +609,7 @@ sudo /opt/peergos-manager/scripts/uninstall.sh --dry-run    # see what would hap
 sudo /opt/peergos-manager/scripts/uninstall.sh              # remove the service, timer and scripts
 ```
 
-By default this keeps your data, jars, config, state, nginx site and system user, so running `install.sh` again brings everything back as it was.
+By default this keeps your data, jars, config, state, nginx site and system user, so running `install.sh` again brings everything back as it was. A data disk stays mounted too; run `setup-data-disk.sh --detach` first if you want it released.
 
 | Flag | Effect |
 |---|---|
@@ -555,6 +666,7 @@ flowchart LR
 | `install.sh` | Idempotent installer. Runs the wizard on first use |
 | `configure.sh` | Setup wizard, `--set KEY=VALUE` and `--show` |
 | `setup-nginx.sh` | Create, refresh or remove the nginx site |
+| `setup-data-disk.sh` | Find spare disks; move the data onto one, or back again |
 | `check-requirements.sh` | Report on, and optionally install, prerequisites |
 | `check-updates.sh` | Read-only release check; emails once per new version |
 | `update.sh` | Update, downgrade or roll back |
@@ -609,6 +721,15 @@ What has been verified:
   - **`update.sh`:** update, downgrade, `--rollback`, `--dry-run` and repeat runs. Also health-check rollback, restart after `SIGTERM` mid-update, the data backup and config validation.
   - **`setup-nginx.sh`:** tested against **real nginx 1.28 `nginx -t`** with generated certificates. Covered: the placeholder, switching to HTTPS once a certificate appears, the no-op re-run, the wildcard warning, and rejection of a mismatched key with byte-for-byte restore. Also protection of foreign files, and remove followed by a second remove.
   - **`configure.sh`:** the wizard on a real terminal, `--set` with awkward password characters, `--show` masking, refusal of unknown keys, and restore after invalid input.
+  - **`setup-data-disk.sh`:** tested with **real loop-device disks**, real `sfdisk`, `mkfs.ext4`, `mount`, `rsync` and `chattr`, against a sandbox fstab. Covered:
+    - discovery that correctly refused the host's mounted, swap and read-only disks, a disk holding a filesystem, and a disk that was too small;
+    - refusal on a dry run, a wrong confirmation name, or no terminal;
+    - the interactive picker on a real terminal;
+    - failures injected after the copy, after the fstab change and after the mount, each restoring the original state exactly;
+    - a real attach (identical data, hard links preserved, immutable mount point, remount from fstab) and an idempotent re-run;
+    - a failed detach rolling back to the attached state;
+    - a real detach (data back, including files written while on the disk, and fstab byte-identical to the original);
+    - an idempotent second detach.
   - **Other scripts:** the Peergos command line built by `run-peergos.sh`, and `uninstall.sh` including its dry run and repeat runs.
 - **Against live GitHub:** the release lookup, the real jar download and the checksum check.
 
@@ -618,6 +739,7 @@ What has **not** been run on a real host:
 - the systemd units under a real systemd;
 - `apt` installs;
 - an actual nginx reload;
+- a data disk across a real reboot, including `RequiresMountsFor=` holding Peergos back when the disk is missing;
 - delivery of email by either method;
 - Peergos itself starting behind nginx.
 
