@@ -454,13 +454,70 @@ The safety nets are designed so a disk problem cannot quietly cost you data:
 - **The fstab entry is checked first.** It is verified with `findmnt --verify` before it is written.
 - **Safe to re-run.** Running it again once attached reports "already attached". It refuses to touch a mount point or fstab entry for the data directory that it did not create.
 
+### Optional LUKS encryption
+
+When it creates the disk, the script can encrypt it with LUKS2. It asks interactively; for unattended runs, use `--encrypt` or `--no-encrypt`.
+
+```bash
+sudo setup-data-disk.sh --encrypt
+```
+
+How it works:
+
+- A random 4 KiB key file is created at `/etc/cryptsetup-keys.d/peergos-data.key` on the **OS disk**, readable only by root (mode `0400`).
+- The partition becomes a LUKS2 container unlocked by that key, with the ext4 filesystem inside it.
+- An `/etc/crypttab` entry (with `nofail`) unlocks it automatically at boot, before the fstab mount. On Ubuntu this needs the `systemd-cryptsetup` package, which is installed for you if it is missing.
+
+```mermaid
+flowchart TD
+    q{"encrypt?"} -->|no| plain["ext4 straight on the partition"]
+    q -->|yes| ks{"is the key store<br/>on an encrypted disk?"}
+    ks -->|"yes (LUKS found under it)"| ok["carry on"]
+    ks -->|"no, or cannot tell"| warn["explain what is and is not protected"]
+    warn --> accept{"accept?<br/>(--allow-unencrypted-keystore)"}
+    accept -->|no| stop(["nothing changed"])
+    accept -->|yes| ok
+    ok --> rec{"recovery<br/>passphrase?"}
+    rec --> luks["key file + LUKS2 container<br/>+ recovery key slot, tested<br/>+ header backup"]
+    luks --> tab["crypttab entry (nofail)"] --> ext4["ext4 inside the container"]
+```
+
+#### Is the OS disk encrypted?
+
+Storing the key next to the disk it unlocks only helps if the key is protected too. So before it creates anything, the script works out which block device holds `/etc/cryptsetup-keys.d`, and walks that device's parents with `lsblk -s` looking for a LUKS layer. That detects LUKS directly under the root filesystem as well as LUKS under LVM, RAID or partitions. It reports one of three answers:
+
+| Answer | What happens |
+|---|---|
+| The key store is on a LUKS-encrypted disk | It carries on. Someone with the powered-off machine cannot read the key |
+| The key store is **not** encrypted | A warning explains the limits, and you must explicitly agree. Unattended runs need `--allow-unencrypted-keystore` |
+| It cannot tell (for example ZFS native encryption, or a filesystem not on a block device) | Treated as not encrypted |
+
+`--list` and `--dry-run` show this answer without changing anything.
+
+Encryption with an unencrypted OS disk is **not** pointless, but it protects much less:
+
+- **What it still protects:** the data disk **on its own** is unreadable. That helps if the disk is pulled out, stolen without the OS disk, returned under warranty or thrown away.
+- **What it does not protect:** anyone who has the whole machine, or just its OS disk, can read the key and unlock the data.
+- **What Peergos already protects:** Peergos encrypts file contents before they reach your server. LUKS mainly adds protection for what the server stores itself, such as its config, databases and keys.
+
+For protection against theft of the whole machine, encrypt the OS disk as well (Ubuntu offers this at install time).
+
+#### Do not lose the key
+
+With the key only on the OS disk, a failed or reinstalled OS disk would leave the data disk locked for good. So:
+
+- **Recovery passphrase.** You are offered one by default, and it is strongly recommended. It goes in a second LUKS key slot and is tested before the script carries on. Use `--recovery-passphrase-file FILE` for unattended runs. Keep it somewhere safe away from the machine.
+- **Header backup.** The LUKS header is backed up to `/var/lib/peergos-manager/backups/luks-header-UUID.img`. A damaged header otherwise makes the disk unreadable, even with the right key.
+- **Off-machine copies.** Copy the key file and the header backup off the machine as well. The script reminds you.
+- **Keys are never deleted.** If an attach fails, or when you detach, the key file is moved to `/var/lib/peergos-manager/backups/keys/` rather than removed, because it may be the only way to read that disk. An existing key file is never overwritten.
+
 ### Checking on it
 
 ```bash
 sudo setup-data-disk.sh --status
 ```
 
-This shows the disk, its free space, whether the start guard is in place, and whether the pre-disk copy is still on the system disk. `status.sh` also shows a one-line summary, and says clearly if the disk is recorded but **not mounted**, which is the state where Peergos will refuse to start.
+This shows the disk, its free space, whether the start guard is in place, and whether the pre-disk copy is still on the system disk. For an encrypted disk it also shows the LUKS UUID, the key file (warning if it is missing), where the key is stored and whether that is encrypted, whether a recovery passphrase exists, and where the header backup is. `status.sh` also shows a one-line summary, and says clearly if the disk is recorded but **not mounted**, which is the state where Peergos will refuse to start.
 
 ### Moving the data back
 
@@ -478,11 +535,12 @@ flowchart LR
     um -. "any failure" .-> rb
 ```
 
-Detaching first checks the system disk has room. The data disk itself is **never wiped**; it keeps a copy of your data. Use it as a fresh data disk again by wiping it with `wipefs -a` and attaching it. Running `--detach` when no disk is attached does nothing.
+Detaching first checks the system disk has room. For an encrypted disk it also locks the container, removes the crypttab entry (removing `/etc/crypttab` entirely if the attach had created it), and moves the key to `backups/keys/`. If detaching fails part-way, the container is unlocked and mounted again. The data disk itself is **never wiped**; it keeps a copy of your data. Use it as a fresh data disk again by wiping it with `wipefs -a` and attaching it. Running `--detach` when no disk is attached does nothing.
 
 ### Things to know
 
-- Only one data disk is supported, formatted as ext4, and mounted directly at `PEERGOS_PATH`.
+- Only one data disk is supported, formatted as ext4 (optionally inside LUKS2), and mounted directly at `PEERGOS_PATH`.
+- Creating the LUKS container takes up to a minute, because LUKS2 deliberately makes key derivation slow to resist guessing.
 - `uninstall.sh` leaves the data disk mounted, so your data stays put. Run `--detach` first if you want the disk released.
 - A separate disk is not a backup. It protects the operating system from a full data disk, and makes the data easy to move, but a failing disk still loses data. Keep proper backups.
 
@@ -506,6 +564,7 @@ The scripts live in `/opt/peergos-manager/scripts/`.
 | Preview nginx changes | `sudo setup-nginx.sh --dry-run` |
 | List disks and find spare ones | `sudo setup-data-disk.sh --list` |
 | Move the data onto a spare disk | `sudo setup-data-disk.sh` |
+| ...encrypted with LUKS | `sudo setup-data-disk.sh --encrypt` |
 | Data disk state | `sudo setup-data-disk.sh --status` |
 | Move the data back to the system disk | `sudo setup-data-disk.sh --detach` |
 | Check requirements | `check-requirements.sh` |
@@ -595,6 +654,10 @@ The four directories are validated on every run. They must be plain absolute pat
 | Choosing a disk that is in use | Only completely blank disks are offered; attaching needs the disk name typed exactly |
 | Data disk missing at boot | `nofail` lets the host boot; `RequiresMountsFor=` and an immutable mount point stop Peergos starting on the bare directory |
 | Attaching or detaching fails part-way | Every step is undone and the original data is back in place |
+| Encryption key would sit on an unencrypted OS disk | Warned, with what is and is not protected; needs explicit agreement |
+| OS disk lost, holding the only key | Recovery passphrase (tested), LUKS header backup, and a reminder to copy both off the machine |
+| A key file that may still be needed | Never deleted or overwritten; set aside in `backups/keys/` |
+| apt busy with unattended-upgrades | Installs wait up to 5 minutes for the lock rather than failing |
 | Placeholder `you@example.com` left in the config | Treated as "email not configured"; nothing is sent to it |
 | GitHub unreachable for days | One email saying the checker is failing |
 | `install.sh` run again | Config never overwritten; files replaced only if different, with backups; a running service is not restarted |
@@ -730,6 +793,16 @@ What has been verified:
     - a failed detach rolling back to the attached state;
     - a real detach (data back, including files written while on the disk, and fstab byte-identical to the original);
     - an idempotent second detach.
+  - **LUKS option:** tested with real **dm-crypt** and `cryptsetup` 2.8 on loop devices. Covered:
+    - key-store detection, giving all three answers (a LUKS volume, the plain root disk, tmpfs);
+    - refusal of an unattended run on an unencrypted key store;
+    - a dry run that creates nothing;
+    - injected failures after the LUKS step and after the mount, each rolling back fully (container closed, created crypttab removed, key set aside);
+    - an encrypted attach with two key slots, a `0400` key file, the recovery passphrase unlocking and a wrong one failing, and a header backup;
+    - a simulated reboot unlocking from crypttab and mounting from fstab;
+    - a failed detach re-opening and re-mounting;
+    - a real detach leaving the container locked and the kept key still working;
+    - the interactive prompts, including the too-short and mismatched passphrase checks.
   - **Other scripts:** the Peergos command line built by `run-peergos.sh`, and `uninstall.sh` including its dry run and repeat runs.
 - **Against live GitHub:** the release lookup, the real jar download and the checksum check.
 
@@ -739,7 +812,7 @@ What has **not** been run on a real host:
 - the systemd units under a real systemd;
 - `apt` installs;
 - an actual nginx reload;
-- a data disk across a real reboot, including `RequiresMountsFor=` holding Peergos back when the disk is missing;
+- a data disk across a real reboot, including `RequiresMountsFor=` holding Peergos back when the disk is missing, and systemd unlocking an encrypted disk from `/etc/crypttab`;
 - delivery of email by either method;
 - Peergos itself starting behind nginx.
 
