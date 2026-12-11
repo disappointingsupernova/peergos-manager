@@ -143,6 +143,17 @@ Peergos needs A records for both the domain and *.domain, and a certificate cove
 EOF
 ask PUBLIC_DOMAIN "Public domain (e.g. peergos.example.org)" '^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,}$' "Use a lowercase hostname"
 
+if [[ -n $PUBLIC_DOMAIN ]]; then
+  cat <<'EOF'
+
+Post-quantum TLS for the web interface:
+  hybrid-only    TLS 1.3 with hybrid ML-KEM key exchange only. Strongest, but browsers and tools
+                 without hybrid support cannot connect (no classical fallback).
+  prefer-hybrid  Hybrid for every client that supports it, classical for the rest.
+EOF
+  ask TLS_PQ_MODE "TLS mode (hybrid-only or prefer-hybrid)" '^(hybrid-only|prefer-hybrid)$' "Type hybrid-only or prefer-hybrid"
+fi
+
 finish
 
 echo
