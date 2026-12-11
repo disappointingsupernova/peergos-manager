@@ -28,7 +28,8 @@ if [[ -r $STATE_DIR/data-disk.state ]]; then
   disk_uuid="$(source "$STATE_DIR/data-disk.state"; printf '%s' "${UUID:-}")"
   disk_src="$(findmnt -n -o SOURCE --mountpoint "$PEERGOS_PATH" 2>/dev/null || true)"
   if [[ -n $disk_src && "$(blkid -s UUID -o value "$disk_src" 2>/dev/null || true)" == "$disk_uuid" ]]; then
-    echo "Data disk:  $disk_src mounted, $(df -h --output=avail "$PEERGOS_PATH" | tail -n1 | tr -d ' ') free"
+    disk_enc="$(source "$STATE_DIR/data-disk.state"; [[ ${ENCRYPTED:-0} == 1 ]] && echo ', LUKS-encrypted' || true)"
+    echo "Data disk:  $disk_src mounted$disk_enc, $(df -h --output=avail "$PEERGOS_PATH" | tail -n1 | tr -d ' ') free"
   else
     echo "Data disk:  NOT MOUNTED (UUID $disk_uuid), so Peergos will not start. See: setup-data-disk.sh --status"
   fi
