@@ -237,7 +237,51 @@ sudo systemctl restart peergos        # so Peergos picks up -public-domain
 Setting `PUBLIC_DOMAIN` does two things:
 
 - `run-peergos.sh` adds `-public-server true -public-domain peergos.example.org` to the Peergos command line, which the Peergos docs require behind a TLS proxy. Anything you put in `PEERGOS_ARGS` yourself takes precedence.
-- `setup-nginx.sh` builds the site from the [example nginx config in the Peergos documentation](https://book.peergos.org/features/self.html). It proxies `/` to `127.0.0.1:8000` and `/.well-known` to `127.0.0.1:8888`, uses the same TLS protocols, cipher list, HSTS header and 2 MB body limit, and covers `*.domain` as well.
+- `setup-nginx.sh` builds the site from the [example nginx config in the Peergos documentation](https://book.peergos.org/features/self.html). It proxies `/` to `127.0.0.1:8000` and `/.well-known` to `127.0.0.1:8888`, and keeps the docs' HSTS header and 2 MB body limit. It also covers `*.domain`, and uses [post-quantum TLS](#post-quantum-tls) rather than the docs' protocol list.
+
+### Upload size
+
+`client_max_body_size` stays at the 2 MB in the Peergos docs, and that does **not** limit file size. Peergos never sends a request body larger than 2 MiB:
+
+- Files are split into encrypted blocks of at most 1 MiB, because the bitswap protocol caps messages at 2 MiB.
+- Blocks are uploaded in groups no bigger than one block.
+- A bulk commit is capped at 2 MiB. The Peergos source describes `ContentAddressedStorage.MAX_BULK_COMMIT_SIZE` as what a server in front of a proxy will accept.
+
+A file of any size therefore uploads as many small requests. A larger limit would add nothing for Peergos, and would only let clients send bigger bodies for nginx to buffer. In testing, a 2 MiB request passed through and one byte more got `413`.
+
+### Post-quantum TLS
+
+The nginx site uses **hybrid post-quantum key exchange**: ML-KEM (FIPS 203) combined with classical elliptic-curve Diffie-Hellman, so the connection is safe if either one holds. This protects recorded traffic against "harvest now, decrypt later". It needs OpenSSL 3.5 or later, which Ubuntu 26.04 ships, and nginx 1.28. Choose the mode with `TLS_PQ_MODE` (or in `configure.sh`), then re-run `setup-nginx.sh`:
+
+| | `hybrid-only` (default) | `prefer-hybrid` |
+|---|---|---|
+| Protocols | TLS 1.3 only | TLS 1.2 and 1.3 |
+| Key exchange | `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` | the same hybrids first, then `X25519`, P-256, P-384 |
+| Classical fallback | **none**. Clients without hybrid support are refused | yes, for clients that cannot do hybrid |
+| Pure ML-KEM (not hybrid) | refused | refused |
+| A capable client that sends a classical key share first | upgraded to hybrid | upgraded to hybrid (the classical groups sit after a `/`, so OpenSSL never quietly downgrades) |
+| TLS 1.3 cipher suites | AES-256-GCM, ChaCha20-Poly1305 | AES-256-GCM, ChaCha20-Poly1305 |
+
+```mermaid
+flowchart TD
+    c(["client hello"]) --> v{"TLS 1.3?"}
+    v -->|"no (TLS 1.2)"| m1{"mode"}
+    m1 -->|hybrid-only| r1(["refused"])
+    m1 -->|prefer-hybrid| cl(["classical ECDHE"])
+    v -->|yes| h{"client supports a<br/>hybrid ML-KEM group?"}
+    h -->|yes| hy(["hybrid key exchange<br/>X25519MLKEM768"])
+    h -->|no| m2{"mode"}
+    m2 -->|hybrid-only| r2(["refused"])
+    m2 -->|prefer-hybrid| cl
+```
+
+The TLS 1.3 cipher suites are now actually restricted. The Peergos docs exclude AES-128-GCM, but they do it in `ssl_ciphers`, which OpenSSL only applies to TLS 1.2 and below. So that exclusion never took effect. The template enforces it with `ssl_conf_command Ciphersuites`.
+
+**Who can connect in `hybrid-only` mode.** Current Chrome, Edge, Firefox and Safari support `X25519MLKEM768`, as do `curl` and `openssl` built on OpenSSL 3.5 (stock Ubuntu 26.04 `curl` negotiated it in testing). Older browsers, older command-line tools, and many uptime monitors and scanners will get a handshake failure. In Java, hybrid TLS arrived in JDK 27; older JDKs only get it through later updates. If something you rely on cannot connect, switch to `prefer-hybrid`. Peergos's own P2P traffic on port 4001 does not go through nginx, so this setting does not affect it.
+
+**What "post-quantum" covers here.** The key exchange is post-quantum hybrid, which is what protects your traffic's confidentiality. The **certificate is still classical** (ECDSA or RSA), because publicly trusted post-quantum certificates do not exist yet. That is the accepted position for now: a forged classical signature only helps an attacker with a quantum computer at connection time, whereas weak key exchange can be exploited years later from a recording.
+
+If nginx runs with an OpenSSL older than 3.5 (Ubuntu 24.04 has 3.0), `hybrid-only` refuses to write the config and nothing changes. `prefer-hybrid` falls back to classical-only and warns that there is no post-quantum protection.
 
 ### Re-run it whenever certificates change
 
@@ -612,6 +656,7 @@ The four directories are validated on every run. They must be plain absolute pat
 | `NGINX_TLS_KEY` | `/etc/letsencrypt/live/<domain>/privkey.pem` | Private key |
 | `PEERGOS_HTTP_PORT` | `8000` | Where nginx proxies the web interface |
 | `PEERGOS_WELLKNOWN_PORT` | `8888` | Where nginx proxies `/.well-known` |
+| `TLS_PQ_MODE` | `hybrid-only` | `hybrid-only` or `prefer-hybrid`; see [Post-quantum TLS](#post-quantum-tls) |
 
 ### Releases and updates
 
@@ -648,6 +693,7 @@ The four directories are validated on every run. They must be plain absolute pat
 | Update interrupted (Ctrl-C, `kill`, error) while the service is stopped | Service started again, on the previous jar if it had already been switched |
 | Two tasks at once | A lock makes the second exit cleanly |
 | Typo in a directory setting | Rejected before any `rm` or `mv` |
+| `hybrid-only` TLS on an OpenSSL without ML-KEM | Refused before writing anything; the existing site keeps working |
 | Invalid value given to `configure.sh` | Previous config restored automatically |
 | nginx rejects a new config | Previous site restored, nginx not reloaded |
 | Someone else's nginx site at the same path | Left alone unless `--force` |
@@ -783,6 +829,11 @@ What has been verified:
 - **On Ubuntu 26.04 in a sandbox:**
   - **`update.sh`:** update, downgrade, `--rollback`, `--dry-run` and repeat runs. Also health-check rollback, restart after `SIGTERM` mid-update, the data backup and config validation.
   - **`setup-nginx.sh`:** tested against **real nginx 1.28 `nginx -t`** with generated certificates. Covered: the placeholder, switching to HTTPS once a certificate appears, the no-op re-run, the wildcard warning, and rejection of a mismatched key with byte-for-byte restore. Also protection of foreign files, and remove followed by a second remove.
+  - **Post-quantum TLS and upload size:** tested by running **real nginx 1.28 with OpenSSL 3.5.5**, configured by `setup-nginx.sh`, and doing real handshakes with `openssl s_client` and `curl`.
+    - `hybrid-only`: accepted `X25519MLKEM768` and `SecP256r1MLKEM768`, and upgraded a client that sent a classical key share first. Refused classical-only clients, pure ML-KEM, TLS 1.2 and AES-128-GCM.
+    - `prefer-hybrid`: gave hybrid to capable clients (no silent downgrade) and classical to the rest.
+    - Old OpenSSL: refused or warned, as described above.
+    - Upload size: a 2 MiB body passed through to the upstream, and 2 MiB plus one byte got `413`.
   - **`configure.sh`:** the wizard on a real terminal, `--set` with awkward password characters, `--show` masking, refusal of unknown keys, and restore after invalid input.
   - **`setup-data-disk.sh`:** tested with **real loop-device disks**, real `sfdisk`, `mkfs.ext4`, `mount`, `rsync` and `chattr`, against a sandbox fstab. Covered:
     - discovery that correctly refused the host's mounted, swap and read-only disks, a disk holding a filesystem, and a disk that was too small;
