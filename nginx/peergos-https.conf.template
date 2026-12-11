@@ -1,0 +1,51 @@
+# Managed by peergos-manager (scripts/setup-nginx.sh). Manual edits are overwritten on the next
+# run (a backup of the previous file is kept). Re-run setup-nginx.sh after changing certificates.
+# Based on the example in https://book.peergos.org/features/self.html
+# Mode: https
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name @DOMAIN@ *.@DOMAIN@;
+
+    location ^~ /.well-known {
+        allow all;
+        proxy_pass http://127.0.0.1:@WELLKNOWN_PORT@;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+server {
+    listen 443 ssl@HTTP2_LISTEN@;
+    listen [::]:443 ssl@HTTP2_LISTEN@;
+    @HTTP2_DIRECTIVE@
+    server_name @DOMAIN@ *.@DOMAIN@;
+
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_prefer_server_ciphers on;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 10m;
+
+    ssl_ciphers TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:!TLS_AES_128_GCM_SHA256;
+    ssl_certificate @TLS_CERT@;
+    ssl_certificate_key @TLS_KEY@;
+
+    add_header Strict-Transport-Security "max-age=31536000" always;
+
+    client_max_body_size 2M;
+
+    location / {
+        proxy_pass http://127.0.0.1:@HTTP_PORT@;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header Host $http_host;
+        allow all;
+    }
+
+    location ^~ /.well-known {
+        allow all;
+        proxy_pass http://127.0.0.1:@WELLKNOWN_PORT@;
+    }
+}
