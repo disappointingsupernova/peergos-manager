@@ -24,6 +24,17 @@ else
   echo "Java:       not found"
 fi
 echo "Data:       $PEERGOS_PATH ($(du -sh "$PEERGOS_PATH" 2>/dev/null | cut -f1))"
+if [[ -r $STATE_DIR/data-disk.state ]]; then
+  disk_uuid="$(source "$STATE_DIR/data-disk.state"; printf '%s' "${UUID:-}")"
+  disk_src="$(findmnt -n -o SOURCE --mountpoint "$PEERGOS_PATH" 2>/dev/null || true)"
+  if [[ -n $disk_src && "$(blkid -s UUID -o value "$disk_src" 2>/dev/null || true)" == "$disk_uuid" ]]; then
+    echo "Data disk:  $disk_src mounted, $(df -h --output=avail "$PEERGOS_PATH" | tail -n1 | tr -d ' ') free"
+  else
+    echo "Data disk:  NOT MOUNTED (UUID $disk_uuid), so Peergos will not start. See: setup-data-disk.sh --status"
+  fi
+else
+  echo "Data disk:  none (on the system disk; see setup-data-disk.sh --list)"
+fi
 echo "Cached:     $(for f in "$INSTALL_DIR"/Peergos-*.jar; do [[ -e $f ]] && { v="${f##*/Peergos-}"; printf '%s ' "${v%.jar}"; }; done) (undo a change: update.sh --rollback)"
 echo "Update chk: $(systemctl is-active "$SERVICE_NAME-update-check.timer" 2>/dev/null || true); next: $(systemctl list-timers "$SERVICE_NAME-update-check.timer" --no-legend 2>/dev/null | awk '{print $1, $2}')"
 echo "Last note:  $(cat "$STATE_DIR/last_notified_version" 2>/dev/null || echo none)"
