@@ -1,0 +1,19 @@
+# Managed by peergos-manager (scripts/setup-nginx.sh). Manual edits are overwritten on the next
+# run (a backup of the previous file is kept). Re-run setup-nginx.sh once a TLS certificate exists.
+# Mode: http-only placeholder (no certificate found yet)
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name @DOMAIN@ *.@DOMAIN@;
+
+    location ^~ /.well-known {
+        allow all;
+        proxy_pass http://127.0.0.1:@WELLKNOWN_PORT@;
+    }
+
+    location / {
+        default_type text/plain;
+        return 503 "TLS certificate not installed yet. Run setup-nginx.sh again once it is in place.\n";
+    }
+}
