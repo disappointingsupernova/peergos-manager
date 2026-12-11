@@ -24,17 +24,31 @@ server {
     @HTTP2_DIRECTIVE@
     server_name @DOMAIN@ *.@DOMAIN@;
 
-    ssl_protocols TLSv1.2 TLSv1.3;
+    # Post-quantum mode: @TLS_PQ_MODE@ (TLS_PQ_MODE in the peergos-manager config)
+    #   hybrid-only    TLS 1.3 with hybrid ML-KEM key exchange only. Clients that cannot do
+    #                  hybrid key exchange cannot connect. There is no classical fallback.
+    #   prefer-hybrid  hybrid first. Classical groups come after "/", so a client that supports
+    #                  hybrid is never quietly downgraded, but older clients can still connect.
+    ssl_protocols @TLS_PROTOCOLS@;
+    ssl_ecdh_curve @TLS_GROUPS@;
     ssl_prefer_server_ciphers on;
     ssl_session_cache shared:SSL:10m;
     ssl_session_timeout 10m;
 
-    ssl_ciphers TLS_CHACHA20_POLY1305_SHA256:TLS_AES_256_GCM_SHA384:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305:!TLS_AES_128_GCM_SHA256;
+    # TLS 1.3 suites: AES-256-GCM and ChaCha20 only. The Peergos docs exclude AES-128, but
+    # ssl_ciphers only governs TLS 1.2 and below, so TLS 1.3 needs ssl_conf_command.
+    ssl_conf_command Ciphersuites TLS_AES_256_GCM_SHA384:TLS_CHACHA20_POLY1305_SHA256;
+    # TLS 1.2 suites, from the Peergos docs (only used in prefer-hybrid mode).
+    ssl_ciphers ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
     ssl_certificate @TLS_CERT@;
     ssl_certificate_key @TLS_KEY@;
 
     add_header Strict-Transport-Security "max-age=31536000" always;
 
+    # 2M is deliberate, as in the Peergos docs, and does not limit file size. Peergos splits
+    # uploads into blocks of at most 1 MiB and caps a bulk commit at 2 MiB
+    # (ContentAddressedStorage.MAX_BULK_COMMIT_SIZE, "what a server in front of a proxy will
+    # accept"). A larger limit would only let clients send bigger bodies for nginx to buffer.
     client_max_body_size 2M;
 
     location / {

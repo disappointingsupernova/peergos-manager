@@ -115,7 +115,42 @@ if command -v nginx >/dev/null; then
   fi
 fi
 
+# Post-quantum key exchange. Hybrid ML-KEM groups need OpenSSL 3.5 or later at run time.
+HYBRID_GROUPS="X25519MLKEM768:SecP256r1MLKEM768:SecP384r1MLKEM1024"
+CLASSIC_GROUPS="X25519:secp256r1:secp384r1"
+tls_protocols="TLSv1.3" tls_groups=$HYBRID_GROUPS
+if [[ $mode == https ]]; then
+  ossl=""
+  if command -v nginx >/dev/null; then
+    ossl="$(nginx -V 2>&1 | sed -n 's/.*running with OpenSSL \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+    [[ -n $ossl ]] || ossl="$(nginx -V 2>&1 | sed -n 's/.*built with OpenSSL \([0-9][0-9.]*\).*/\1/p' | head -n1)"
+  fi
+  has_mlkem=0
+  if [[ -n $ossl ]] && { [[ $ossl == 3.5.0 ]] || version_gt "$ossl" 3.5.0; }; then has_mlkem=1; fi
+  if ((DRY)) && [[ -z $ossl ]]; then has_mlkem=1; fi   # nginx not installed yet: assume Ubuntu 26.04's
+
+  case "$TLS_PQ_MODE" in
+    hybrid-only)
+      ((has_mlkem)) || die "TLS_PQ_MODE=hybrid-only needs nginx running with OpenSSL 3.5 or later (found: ${ossl:-unknown}). Ubuntu 26.04 has it. Otherwise set TLS_PQ_MODE=prefer-hybrid. Nothing was changed."
+      log "TLS: hybrid post-quantum only (TLS 1.3, $HYBRID_GROUPS). No classical fallback; clients without hybrid support cannot connect. OpenSSL $ossl."
+      ;;
+    prefer-hybrid)
+      tls_protocols="TLSv1.2 TLSv1.3"
+      if ((has_mlkem)); then
+        tls_groups="$HYBRID_GROUPS/$CLASSIC_GROUPS"
+        log "TLS: hybrid post-quantum preferred, classical fallback for older clients. OpenSSL $ossl."
+      else
+        tls_groups=$CLASSIC_GROUPS
+        log "WARNING: nginx runs with OpenSSL ${ossl:-unknown}, which has no ML-KEM. TLS will be classical only, with no post-quantum protection."
+      fi
+      ;;
+  esac
+fi
+
 sed -e "s|@DOMAIN@|$PUBLIC_DOMAIN|g" \
+    -e "s|@TLS_PQ_MODE@|$TLS_PQ_MODE|g" \
+    -e "s|@TLS_PROTOCOLS@|$tls_protocols|g" \
+    -e "s|@TLS_GROUPS@|$tls_groups|g" \
     -e "s|@TLS_CERT@|$NGINX_TLS_CERT|g" \
     -e "s|@TLS_KEY@|$NGINX_TLS_KEY|g" \
     -e "s|@HTTP_PORT@|$PEERGOS_HTTP_PORT|g" \
