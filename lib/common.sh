@@ -44,6 +44,7 @@ apply_defaults() {
   : "${PUBLIC_DOMAIN:=}"
   : "${PEERGOS_HTTP_PORT:=8000}"
   : "${PEERGOS_WELLKNOWN_PORT:=8888}"
+  : "${TLS_PQ_MODE:=hybrid-only}"
   if [[ -n $PUBLIC_DOMAIN ]]; then
     : "${NGINX_TLS_CERT:=/etc/letsencrypt/live/$PUBLIC_DOMAIN/fullchain.pem}"
     : "${NGINX_TLS_KEY:=/etc/letsencrypt/live/$PUBLIC_DOMAIN/privkey.pem}"
@@ -95,6 +96,8 @@ validate_config() {
       [[ ${!v} =~ ^/[A-Za-z0-9_./+-]+$ && ${!v} != *..* ]] || die "$v must be a plain absolute path; got '${!v}'"
     done
   fi
+  [[ $TLS_PQ_MODE == hybrid-only || $TLS_PQ_MODE == prefer-hybrid ]] ||
+    die "TLS_PQ_MODE must be hybrid-only or prefer-hybrid; got '$TLS_PQ_MODE'"
   for v in PEERGOS_HTTP_PORT PEERGOS_WELLKNOWN_PORT; do
     [[ ${!v} =~ ^[0-9]+$ ]] && ((${!v} >= 1 && ${!v} <= 65535)) || die "$v must be a port number (1-65535)"
   done
