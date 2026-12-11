@@ -1,0 +1,64 @@
+# peergos-manager configuration
+# Installed to /etc/peergos-manager/peergos-manager.conf (mode 640, root:peergos).
+# This file is sourced by bash: use KEY="value" with no spaces around "=".
+# Easiest way to change it: sudo scripts/configure.sh (wizard) or
+#   sudo scripts/configure.sh --set KEY=VALUE
+# After changing paths, user, service name or CHECK_SCHEDULE, re-run scripts/install.sh
+# so the systemd units are regenerated.
+
+# ---- Layout ----------------------------------------------------------------
+PEERGOS_USER="peergos"              # dedicated system user the service runs as
+SERVICE_NAME="peergos"              # systemd unit name
+INSTALL_DIR="/opt/peergos"          # jars live here (Peergos.jar -> current version)
+MANAGER_DIR="/opt/peergos-manager"  # where these scripts are installed
+PEERGOS_PATH="/var/lib/peergos"     # Peergos data (exported as PEERGOS_PATH)
+STATE_DIR="/var/lib/peergos-manager" # manager state (last notified version, lock, backups)
+
+# ---- Peergos runtime -------------------------------------------------------
+JAVA_BIN="java"
+JAVA_MIN_VERSION="25"               # the jar requires Java >= 25
+JAVA_OPTS=""                        # e.g. "-Xmx2g"
+
+# Extra arguments appended to "Peergos.jar daemon" on every start (space separated).
+PEERGOS_ARGS="-log-to-console true"
+
+# Only used while $PEERGOS_PATH/config does not exist yet (the very first run).
+# The signup token URL is printed to the journal: journalctl -u peergos | grep -i token
+PEERGOS_FIRST_RUN_ARGS="-generate-token true -quota-upload-limit-seconds 600"
+
+# ---- Public access via nginx (optional) ------------------------------------
+# Set a domain to expose the web interface. This adds "-public-server true -public-domain <domain>"
+# to Peergos and lets scripts/setup-nginx.sh build the nginx site. You need A records for the
+# domain AND *.domain, and a certificate covering both. Leave empty for a private server.
+PUBLIC_DOMAIN=""
+# Certificate paths. Empty = /etc/letsencrypt/live/<PUBLIC_DOMAIN>/{fullchain,privkey}.pem
+NGINX_TLS_CERT=""
+NGINX_TLS_KEY=""
+# Ports Peergos serves on, as used by the nginx example in the Peergos docs.
+PEERGOS_HTTP_PORT="8000"
+PEERGOS_WELLKNOWN_PORT="8888"
+
+# ---- Releases --------------------------------------------------------------
+GITHUB_REPO="Peergos/web-ui"        # releases (incl. Peergos.jar) are published here
+GITHUB_TOKEN=""                     # optional; only needed if you hit API rate limits
+KEEP_VERSIONS="3"                   # old jars kept for rollback (minimum 2)
+HEALTH_WAIT="60"                    # seconds the service must stay up after an update
+BACKUP_MAX_MB="200"                 # before an update, top-level files in PEERGOS_PATH smaller than this are copied to STATE_DIR/backups
+CHECK_SCHEDULE="*-*-* 08:00:00"     # systemd OnCalendar value for the update check
+
+# ---- Email notifications ---------------------------------------------------
+# Leave MAIL_TO empty until you have real settings: notices are skipped (and logged), never sent
+# to a placeholder address. The wizard (scripts/configure.sh) fills these in for you.
+MAIL_TO=""                          # comma separated for several recipients
+MAIL_FROM=""                        # empty = peergos-manager@<hostname>
+SUBJECT_PREFIX="[peergos]"
+
+# MAIL_METHOD: auto | sendmail | smtp
+#   auto     = smtp if SMTP_URL is set, otherwise a local sendmail if one exists
+# No mail package is required for smtp: curl speaks SMTP itself.
+MAIL_METHOD="auto"
+
+# SMTP via curl (TLS required). Use smtps:// for port 465, smtp:// for STARTTLS on 587.
+SMTP_URL=""                         # e.g. smtps://smtp.example.com:465
+SMTP_USER=""
+SMTP_PASSWORD=""
