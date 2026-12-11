@@ -30,8 +30,8 @@ else warn "${PRETTY_NAME:-unknown OS}: written for Ubuntu; apt is needed for aut
 
 echo "Base tools"
 declare -a missing=()
-declare -A pkg_for=([curl]=curl [jq]=jq [flock]=util-linux [sha256sum]=coreutils [openssl]=openssl)
-for tool in curl jq flock sha256sum openssl; do
+declare -A pkg_for=([curl]=curl [jq]=jq [flock]=util-linux [sha256sum]=coreutils [openssl]=openssl [rsync]=rsync)
+for tool in curl jq flock sha256sum openssl rsync; do
   if command -v "$tool" >/dev/null; then ok "$tool"; else missing+=("$tool"); fi
 done
 if ((${#missing[@]})); then
