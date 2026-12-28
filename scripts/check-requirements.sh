@@ -232,6 +232,11 @@ persist_iptables() {
 check_iptables iptables
 check_iptables ip6tables
 
+# In default (report-only) mode, tell the user how to fix what was found.
+if ((!FIX_FIREWALL && !SKIP_FIREWALL)); then
+  echo "  (to fix firewall rules interactively: sudo $0 --fix-firewall)"
+fi
+
 if [[ -n $PUBLIC_DOMAIN ]]; then
   if command -v nginx >/dev/null; then ok "nginx installed (for $PUBLIC_DOMAIN)"
   else warn "PUBLIC_DOMAIN is set but nginx is not installed. scripts/setup-nginx.sh installs it"; fi

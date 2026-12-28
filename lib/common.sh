@@ -219,7 +219,13 @@ smtp_reachable() {
   host="${hostport%:*}"
   port="${hostport##*:}"
   [[ $port =~ ^[0-9]+$ ]] || port=25
-  curl -fsSL --max-time 10 --connect-only "telnet://$host:$port" >/dev/null 2>&1
+  # Try nc first (most reliable for a raw TCP connect), fall back to /dev/tcp.
+  if command -v nc >/dev/null 2>&1; then
+    nc -z -w 10 "$host" "$port" >/dev/null 2>&1
+  else
+    # bash built-in TCP connect; times out via the read
+    { echo >/dev/tcp/"$host"/"$port"; } 2>/dev/null
+  fi
 }
 
 # ---------- email ----------
