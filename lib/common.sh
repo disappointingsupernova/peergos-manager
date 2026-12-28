@@ -219,13 +219,10 @@ smtp_reachable() {
   host="${hostport%:*}"
   port="${hostport##*:}"
   [[ $port =~ ^[0-9]+$ ]] || port=25
-  # Try nc first (most reliable for a raw TCP connect), fall back to /dev/tcp.
-  if command -v nc >/dev/null 2>&1; then
-    nc -z -w 10 "$host" "$port" >/dev/null 2>&1
-  else
-    # bash built-in TCP connect; times out via the read
-    { echo >/dev/tcp/"$host"/"$port"; } 2>/dev/null
-  fi
+  # Use bash /dev/tcp for a raw TCP connect — no external tool needed, no nc flag ambiguity
+  # (nc -z is BSD netcat only; ncat on Ubuntu does not support it).
+  # Wrap in a subshell so the failed open does not kill the caller under set -e.
+  ( exec 3>/dev/tcp/"$host"/"$port" ) 2>/dev/null
 }
 
 # ---------- email ----------
