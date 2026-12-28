@@ -45,9 +45,9 @@ set_aside() { # <path>  rename to <path>.removed-<ts> (reversible)
 
 [[ -d $STATE_DIR ]] && acquire_lock
 
-units=("$SERVICE_NAME-update-check.timer" "$SERVICE_NAME-update-check.service" "$SERVICE_NAME.service")
+units=("$SERVICE_NAME-status-check.timer" "$SERVICE_NAME-status-check.service" "$SERVICE_NAME-update-check.timer" "$SERVICE_NAME-update-check.service" "$SERVICE_NAME.service")
 
-for u in "$SERVICE_NAME-update-check.timer" "$SERVICE_NAME.service"; do
+for u in "$SERVICE_NAME-status-check.timer" "$SERVICE_NAME-update-check.timer" "$SERVICE_NAME.service"; do
   if systemctl cat "$u" &>/dev/null; then
     run systemctl disable --now "$u" || log "Could not disable $u (continuing)"
   fi

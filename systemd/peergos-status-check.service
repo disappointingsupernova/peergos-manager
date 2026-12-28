@@ -1,0 +1,9 @@
+[Unit]
+Description=Peergos health check (emails on warnings)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=PEERGOS_MANAGER_CONF=@CONFIG_FILE@
+ExecStart=@MANAGER_DIR@/scripts/status.sh --email

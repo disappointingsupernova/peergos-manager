@@ -86,6 +86,10 @@ ok "$(df -h --output=avail "$check_dir" | tail -n1 | tr -d ' ') free for $PEERGO
 echo "Email notifications (no mail package needed: SMTP is spoken directly by curl)"
 if mail_configured; then
   ok "configured: method=$MAIL_METHOD to=$MAIL_TO"
+  if [[ $MAIL_METHOD == smtp || ( $MAIL_METHOD == auto && -n $SMTP_URL ) ]]; then
+    if smtp_reachable; then ok "SMTP server reachable ($SMTP_URL)"
+    else warn "cannot reach SMTP server at $SMTP_URL (TCP connect failed). Check the URL, port and any firewall rules."; fi
+  fi
 elif [[ -z $MAIL_TO || $MAIL_TO == *@example.com* ]]; then
   warn "no real MAIL_TO set. Run: sudo scripts/configure.sh"
 else

@@ -207,6 +207,21 @@ release_json() {
   fi
 }
 
+# ---------- SMTP reachability ----------
+
+# smtp_reachable  -> 0 if a TCP connection to the SMTP host:port succeeds, 1 otherwise.
+# Only meaningful when MAIL_METHOD is smtp or auto with SMTP_URL set.
+smtp_reachable() {
+  [[ -n $SMTP_URL ]] || return 1
+  # Strip scheme: smtps://host:port/  or  smtp://host:port
+  local hostport; hostport="${SMTP_URL#*://}"; hostport="${hostport%%/*}"
+  local host port
+  host="${hostport%:*}"
+  port="${hostport##*:}"
+  [[ $port =~ ^[0-9]+$ ]] || port=25
+  curl -fsSL --max-time 10 --connect-only "telnet://$host:$port" >/dev/null 2>&1
+}
+
 # ---------- email ----------
 
 mail_configured() {

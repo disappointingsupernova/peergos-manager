@@ -99,7 +99,9 @@ trap 'rm -rf "$work"' EXIT
 units_changed=0 service_unit_changed=0
 for pair in "peergos.service:$SERVICE_NAME.service" \
             "peergos-update-check.service:$SERVICE_NAME-update-check.service" \
-            "peergos-update-check.timer:$SERVICE_NAME-update-check.timer"; do
+            "peergos-update-check.timer:$SERVICE_NAME-update-check.timer" \
+            "peergos-status-check.service:$SERVICE_NAME-status-check.service" \
+            "peergos-status-check.timer:$SERVICE_NAME-status-check.timer"; do
   tmpl="${pair%%:*}" unit="${pair##*:}"
   render "$SRC/systemd/$tmpl" >"$work/$unit"
   if write_if_changed "$work/$unit" "/etc/systemd/system/$unit"; then
@@ -116,6 +118,7 @@ exec 9>&-   # release our lock so update.sh can take its own
 
 # 7. Enable. Starting is only done if not already running.
 systemctl enable --now "$SERVICE_NAME-update-check.timer"
+systemctl enable --now "$SERVICE_NAME-status-check.timer"
 systemctl enable "$SERVICE_NAME"
 if ((START)); then
   if systemctl is-active --quiet "$SERVICE_NAME"; then
