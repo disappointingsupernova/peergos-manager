@@ -1,14 +1,26 @@
 #!/usr/bin/env bash
 # Verify (and optionally install) everything Peergos needs on this host. Targets Ubuntu (apt).
-#   check-requirements.sh            report only, changes nothing
-#   check-requirements.sh --install  apt-install whatever is missing (needs root; idempotent)
+#   check-requirements.sh                report only, changes nothing
+#   check-requirements.sh --install      apt-install whatever is missing (needs root; idempotent)
+#   check-requirements.sh --fix-firewall prompt to add each missing iptables rule and persist
+#   check-requirements.sh --skip-firewall check and report firewall state, never prompt to fix
 set -euo pipefail
 SCRIPT_NAME=check-requirements
 # shellcheck source=../lib/common.sh
 source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 
-DO_INSTALL=0
-[[ ${1:-} == --install ]] && DO_INSTALL=1
+DO_INSTALL=0 FIX_FIREWALL=0 SKIP_FIREWALL=0
+while (($#)); do
+  case "$1" in
+    --install)       DO_INSTALL=1 ;;
+    --fix-firewall)  FIX_FIREWALL=1 ;;
+    --skip-firewall) SKIP_FIREWALL=1 ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) die "Unknown argument: $1" ;;
+  esac
+  shift
+done
+[[ $FIX_FIREWALL -eq 1 && $SKIP_FIREWALL -eq 1 ]] && die "--fix-firewall and --skip-firewall are mutually exclusive"
 
 load_config --optional   # works before the config exists (first install)
 
@@ -111,37 +123,112 @@ else
 fi
 
 # Check iptables/ip6tables for common misconfigurations.
-# An unconditional ACCEPT rule (no -i/-s/-d) in INPUT makes the DROP policy and all
-# rules below it irrelevant: every port is effectively open.
+# With --fix-firewall: prompt to apply each missing rule individually, then persist.
 check_iptables() {
   local cmd=$1
   command -v "$cmd" >/dev/null || return 0
   local rules; rules="$($cmd -S INPUT 2>/dev/null)" || return 0
   [[ -n $rules ]] || return 0
+  local any_fixed=0
+
+  # Helper: prompt and optionally apply one rule.
+  # ask_rule <description> <cmd> <args...>
+  ask_rule() {
+    local desc=$1; shift
+    local icmd=$1; shift
+    if ((SKIP_FIREWALL)); then
+      warn "$icmd: $desc"
+      return
+    fi
+    if ((FIX_FIREWALL)); then
+      [[ $EUID -eq 0 ]] || { warn "$icmd: $desc (re-run as root to fix)"; return; }
+      printf '  [warn] %s: %s\n' "$icmd" "$desc"
+      printf '         Add rule: %s %s ? [y/N] ' "$icmd" "$*"
+      local ans; read -r ans </dev/tty
+      if [[ $ans == [yY] ]]; then
+        "$icmd" "$@"
+        ok "$icmd: added: $*"
+        any_fixed=1
+      else
+        warn "$icmd: skipped — $desc"
+      fi
+    else
+      warn "$icmd: $desc"
+    fi
+  }
 
   if grep -qE '^-A INPUT -j ACCEPT$' <<<"$rules"; then
-    warn "$cmd: INPUT has an unconditional ACCEPT rule — the DROP policy and all rules below it are bypassed. Every port is open. Review: $cmd -L INPUT -n --line-numbers"
+    warn "$cmd: INPUT has an unconditional ACCEPT rule — DROP policy and all rules below it are bypassed. Every port is open."
+    warn "      Review and remove it manually: $cmd -L INPUT -n --line-numbers  then  $cmd -D INPUT -j ACCEPT"
   fi
 
   if ! grep -q '^-P INPUT DROP' <<<"$rules"; then
-    warn "$cmd: INPUT policy is not DROP"
+    ask_rule "INPUT policy is not DROP" "$cmd" -P INPUT DROP
+  else
+    ok "$cmd: INPUT policy is DROP"
   fi
 
-  if ! grep -qE -- '-A INPUT .* -p tcp .* --dport 4001 .* -j ACCEPT' <<<"$rules"; then
-    warn "$cmd: no explicit ACCEPT rule for tcp/4001 (Peergos P2P)"
+  if ! grep -qE -- "-A INPUT .* -p tcp .* --dport 4001 .* -j ACCEPT" <<<"$rules"; then
+    ask_rule "no ACCEPT rule for tcp/4001 (Peergos P2P)" "$cmd" -A INPUT -p tcp --dport 4001 -j ACCEPT
+  else
+    ok "$cmd: tcp/4001 accepted"
   fi
-  if ! grep -qE -- '-A INPUT .* -p udp .* --dport 4001 .* -j ACCEPT' <<<"$rules"; then
-    warn "$cmd: no explicit ACCEPT rule for udp/4001 (Peergos P2P)"
+  if ! grep -qE -- "-A INPUT .* -p udp .* --dport 4001 .* -j ACCEPT" <<<"$rules"; then
+    ask_rule "no ACCEPT rule for udp/4001 (Peergos P2P)" "$cmd" -A INPUT -p udp --dport 4001 -j ACCEPT
+  else
+    ok "$cmd: udp/4001 accepted"
   fi
 
   if [[ -n $PUBLIC_DOMAIN ]]; then
     for port in 80 443; do
       if ! grep -qE -- "-A INPUT .* -p tcp .* --dport $port .* -j ACCEPT" <<<"$rules"; then
-        warn "$cmd: no explicit ACCEPT rule for tcp/$port (needed for PUBLIC_DOMAIN=$PUBLIC_DOMAIN)"
+        ask_rule "no ACCEPT rule for tcp/$port (needed for PUBLIC_DOMAIN=$PUBLIC_DOMAIN)" "$cmd" -A INPUT -p tcp --dport "$port" -j ACCEPT
+      else
+        ok "$cmd: tcp/$port accepted"
       fi
     done
   fi
+
+  # Persist if we changed anything
+  if ((any_fixed)); then
+    persist_iptables "$cmd"
+  fi
 }
+
+# Save rules so they survive a reboot.
+# Installs iptables-persistent / netfilter-persistent if missing (with a prompt).
+persist_iptables() {
+  local cmd=$1
+  if ! command -v netfilter-persistent >/dev/null && ! command -v iptables-save >/dev/null; then
+    warn "Cannot persist rules: neither netfilter-persistent nor iptables-save found"
+    return
+  fi
+  if ! dpkg -l iptables-persistent &>/dev/null 2>&1; then
+    printf '  Install iptables-persistent to save rules across reboots? [y/N] '
+    local ans; read -r ans </dev/tty
+    if [[ $ans == [yY] ]]; then
+      # Pre-answer debconf so it does not ask to save current rules interactively
+      echo iptables-persistent iptables-persistent/autosave_v4 boolean true | debconf-set-selections
+      echo iptables-persistent iptables-persistent/autosave_v6 boolean true | debconf-set-selections
+      apt_install iptables-persistent && ok "iptables-persistent installed"
+    else
+      warn "Rules applied to running kernel but NOT persisted — they will be lost on reboot"
+      return
+    fi
+  fi
+  if command -v netfilter-persistent >/dev/null; then
+    netfilter-persistent save
+    ok "$cmd: rules persisted via netfilter-persistent"
+  else
+    local savefile
+    if [[ $cmd == ip6tables ]]; then savefile=/etc/iptables/rules.v6
+    else savefile=/etc/iptables/rules.v4; fi
+    install -d -m 755 /etc/iptables
+    "${cmd}-save" >"$savefile"
+    ok "$cmd: rules saved to $savefile"
+  fi
+}
+
 check_iptables iptables
 check_iptables ip6tables
 
