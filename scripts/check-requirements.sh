@@ -105,6 +105,42 @@ if command -v ufw >/dev/null && [[ "$(ufw status 2>/dev/null || true)" == "Statu
 else
   warn "ufw inactive or not installed. Make sure tcp AND udp 4001 are reachable from outside"
 fi
+
+# Check iptables/ip6tables for common misconfigurations.
+# An unconditional ACCEPT rule (no -i/-s/-d) in INPUT makes the DROP policy and all
+# rules below it irrelevant: every port is effectively open.
+check_iptables() {
+  local cmd=$1
+  command -v "$cmd" >/dev/null || return 0
+  local rules; rules="$($cmd -S INPUT 2>/dev/null)" || return 0
+  [[ -n $rules ]] || return 0
+
+  if grep -qE '^-A INPUT -j ACCEPT$' <<<"$rules"; then
+    warn "$cmd: INPUT has an unconditional ACCEPT rule — the DROP policy and all rules below it are bypassed. Every port is open. Review: $cmd -L INPUT -n --line-numbers"
+  fi
+
+  if ! grep -q '^-P INPUT DROP' <<<"$rules"; then
+    warn "$cmd: INPUT policy is not DROP"
+  fi
+
+  if ! grep -qE -- '-A INPUT .* -p tcp .* --dport 4001 .* -j ACCEPT' <<<"$rules"; then
+    warn "$cmd: no explicit ACCEPT rule for tcp/4001 (Peergos P2P)"
+  fi
+  if ! grep -qE -- '-A INPUT .* -p udp .* --dport 4001 .* -j ACCEPT' <<<"$rules"; then
+    warn "$cmd: no explicit ACCEPT rule for udp/4001 (Peergos P2P)"
+  fi
+
+  if [[ -n $PUBLIC_DOMAIN ]]; then
+    for port in 80 443; do
+      if ! grep -qE -- "-A INPUT .* -p tcp .* --dport $port .* -j ACCEPT" <<<"$rules"; then
+        warn "$cmd: no explicit ACCEPT rule for tcp/$port (needed for PUBLIC_DOMAIN=$PUBLIC_DOMAIN)"
+      fi
+    done
+  fi
+}
+check_iptables iptables
+check_iptables ip6tables
+
 if [[ -n $PUBLIC_DOMAIN ]]; then
   if command -v nginx >/dev/null; then ok "nginx installed (for $PUBLIC_DOMAIN)"
   else warn "PUBLIC_DOMAIN is set but nginx is not installed. scripts/setup-nginx.sh installs it"; fi

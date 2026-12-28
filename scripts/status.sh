@@ -38,6 +38,18 @@ else
 fi
 echo "Cached:     $(for f in "$INSTALL_DIR"/Peergos-*.jar; do [[ -e $f ]] && { v="${f##*/Peergos-}"; printf '%s ' "${v%.jar}"; }; done) (undo a change: update.sh --rollback)"
 echo "Update chk: $(systemctl is-active "$SERVICE_NAME-update-check.timer" 2>/dev/null || true); next: $(systemctl list-timers "$SERVICE_NAME-update-check.timer" --no-legend 2>/dev/null | awk '{print $1, $2}')"
+iptables_warn=""
+for _ipt in iptables ip6tables; do
+  command -v "$_ipt" >/dev/null || continue
+  _rules="$($_ipt -S INPUT 2>/dev/null)" || continue
+  grep -qE '^-A INPUT -j ACCEPT$' <<<"$_rules" && iptables_warn+="$_ipt:catch-all-ACCEPT "
+done
+if [[ -n $iptables_warn ]]; then
+  echo "Firewall:   WARNING: unconditional ACCEPT rule found ($iptables_warn)- run check-requirements.sh for details"
+else
+  echo "Firewall:   iptables OK"
+fi
+unset _ipt _rules iptables_warn
 echo "Last note:  $(cat "$STATE_DIR/last_notified_version" 2>/dev/null || echo none)"
 echo
 systemctl --no-pager -n 10 status "$SERVICE_NAME" 2>/dev/null | tail -n 12 || true
