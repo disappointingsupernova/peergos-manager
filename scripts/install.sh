@@ -137,6 +137,18 @@ fi
 if [[ -n $PUBLIC_DOMAIN ]]; then
   "$MANAGER_DIR/scripts/setup-nginx.sh" ||
     log "WARNING: nginx setup did not complete (see above). Peergos itself is installed. Fix it and run: sudo $MANAGER_DIR/scripts/setup-nginx.sh"
+
+  # Peergos must be running with -public-domain to behave correctly behind a TLS proxy.
+  # Check the live process args; restart if the flag is missing.
+  if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null; then
+    peergos_pid="$(systemctl show -p MainPID --value "$SERVICE_NAME" 2>/dev/null || true)"
+    if [[ -n $peergos_pid && $peergos_pid != 0 ]] && \
+       ! tr '\0' ' ' </proc/"$peergos_pid"/cmdline 2>/dev/null | grep -q -- '-public-domain'; then
+      log "Restarting $SERVICE_NAME so it picks up -public-domain $PUBLIC_DOMAIN"
+      systemctl restart "$SERVICE_NAME"
+      log "Restarted. New signup URL (if first run): journalctl -u $SERVICE_NAME | grep -i token"
+    fi
+  fi
 fi
 if ! mail_configured; then
   log "NOTE: email is not configured, so you will not be told about new releases. Run: sudo $MANAGER_DIR/scripts/configure.sh"
