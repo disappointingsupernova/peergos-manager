@@ -166,57 +166,70 @@ tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
 
 in_pipe="$tmpdir/in"
-out_pipe="$tmpdir/out"
-mkfifo -m 600 "$in_pipe" "$out_pipe"
+out_file="$tmpdir/out"
+mkfifo -m 600 "$in_pipe"
 
 SERVER_URL="http://127.0.0.1:$PEERGOS_HTTP_PORT"
 log "Using server: $SERVER_URL"
 log "Creating account '$USERNAME' via Peergos shell..."
 
-# Launch the shell in the background
+# Launch the shell, reading from in_pipe, writing stdout+stderr to out_file.
+# We open in_pipe for writing first (exec 8>) which would block waiting for a reader,
+# so we launch the shell process first with in_pipe as stdin, then open the write end.
 # shellcheck disable=SC2086
 sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
   "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" $SHELL_CMD \
-  <"$in_pipe" >"$out_pipe" 2>&1 &
+  <"$in_pipe" >"$out_file" 2>&1 &
 shell_pid=$!
 
-# Open in_pipe for writing (keeps it open so the process doesn't get EOF prematurely)
+# Now open the write end (the shell is already waiting on the read end)
 exec 8>"$in_pipe"
 
 GENERATED_PASSWORD=""
-shell_output=""
 
-# Read output line by line, responding to each prompt
-while IFS= read -r line; do
-  shell_output+="$line"$'\n'
-  case "$line" in
-    *"Generated password:"*)
-      GENERATED_PASSWORD="${line##*Generated password:}"
-      GENERATED_PASSWORD="${GENERATED_PASSWORD## }"
-      log "Shell generated a password (will be shown at the end)."
-      ;;
+# Poll out_file for new lines, responding to prompts as they appear.
+# We stop when the process exits or we have sent all inputs.
+for ((attempt=0; attempt<60; attempt++)); do
+  sleep 0.5
+  # Check if process has exited
+  if ! kill -0 "$shell_pid" 2>/dev/null; then break; fi
+  content="$(cat "$out_file" 2>/dev/null || true)"
+  case "$content" in
     *"Enter Server address"*)
       printf '%s\n' "$SERVER_URL" >&8
-      ;;
-    *"Enter username"*)
-      printf '%s\n' "$USERNAME" >&8
-      ;;
-    *"Re-enter password"*|*"Confirm password"*)
-      [[ -n $GENERATED_PASSWORD ]] || {
-        exec 8>&-; wait "$shell_pid" 2>/dev/null || true
-        die "Shell asked to re-enter password but generated password was not captured"
-      }
-      printf '%s\n' "$GENERATED_PASSWORD" >&8
-      exec 8>&-   # close stdin so the process can finish
-      ;;
-    *"Enter token"*|*"signup token"*)
-      printf '%s\n' "$token" >&8
+      sleep 0.5
       ;;
   esac
-done <"$out_pipe"
+  case "$content" in
+    *"Enter username"*)
+      printf '%s\n' "$USERNAME" >&8
+      sleep 0.5
+      ;;
+  esac
+  case "$content" in
+    *"Generated password:"*)
+      if [[ -z $GENERATED_PASSWORD ]]; then
+        line="$(grep 'Generated password:' "$out_file" | head -n1)"
+        GENERATED_PASSWORD="${line##*Generated password:}"
+        GENERATED_PASSWORD="${GENERATED_PASSWORD## }"
+        log "Shell generated a password (will be shown at the end)."
+      fi
+      ;;
+  esac
+  case "$content" in
+    *"Re-enter password"*|*"Confirm password"*)
+      if [[ -n $GENERATED_PASSWORD ]]; then
+        printf '%s\n' "$GENERATED_PASSWORD" >&8
+        exec 8>&-
+        break
+      fi
+      ;;
+  esac
+done
 
-wait "$shell_pid" 2>/dev/null || true
 exec 8>&- 2>/dev/null || true
+wait "$shell_pid" 2>/dev/null || true
+shell_output="$(cat "$out_file" 2>/dev/null || true)"
 
 [[ -n $GENERATED_PASSWORD ]] ||
   die "Could not capture the generated password. Shell output:\n$shell_output"
