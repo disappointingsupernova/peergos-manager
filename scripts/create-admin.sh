@@ -144,29 +144,17 @@ log "Token generated."
 
 # ------------------------------------------------------------------ create the account
 
-# The Peergos shell is a REPL. When called with -peergos-url, -username and
-# PEERGOS_PASSWORD it logs in non-interactively, then presents a '> ' prompt.
-# We send 'useradd' as the first command, then respond to 'Re-enter password'
-# with the generated password.
+# The Peergos shell is a REPL running in dumb terminal mode (no tty).
+# With -peergos-url, -username and -signup-token it skips login and goes
+# straight to generating a password for the new account, then asks to re-enter it.
 #
 # Interaction sequence:
-#   shell starts with flags -> '> '          -> send: useradd
-#   shell generates password, prints it      -> capture it
-#   'Re-enter password > '                   -> send: <generated password>
-#   shell confirms, exits
+#   shell starts -> generates password, prints 'Generated password: <words>'
+#   'Re-enter password > '  -> send: <generated password>
+#   shell confirms and exits
 #
-# We need a password to log the shell in. Since there is no existing admin,
-# we use a randomly generated throwaway password for the shell login itself
-# (the shell login is separate from the new account's password).
-# Actually: the shell -username/-PEERGOS_PASSWORD flags log in as an existing
-# user. For creating the very first account we cannot log in as anyone.
-# Instead, pass the signup token directly to useradd as a shell command argument.
-#
-# The correct invocation for a fresh server with no existing users:
-#   java -jar Peergos.jar shell useradd -peergos-url URL -signup-token TOKEN
-# The shell starts without logging in (no -username/-PEERGOS_PASSWORD),
-# presents '> ', we send nothing (useradd is the subcommand), and it
-# generates+prints the password then asks to re-enter it.
+# We use a named pipe for stdin and a regular file for stdout so there is no
+# blocking open on the output side.
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
@@ -175,7 +163,6 @@ in_pipe="$tmpdir/in"
 out_file="$tmpdir/out"
 mkfifo -m 600 "$in_pipe"
 
-SERVER_URL="http://127.0.0.1:$PEERGOS_HTTP_PORT"
 log "Using server: $SERVER_URL"
 log "Creating account '$USERNAME' via Peergos shell (dumb terminal mode)..."
 
@@ -226,6 +213,8 @@ for ((attempt=0; attempt<120; attempt++)); do
 done
 
 exec 8>&- 2>/dev/null || true
+# Give the shell a moment to finish writing after we close its stdin
+sleep 1
 wait "$shell_pid" 2>/dev/null || true
 shell_output="$(cat "$out_file" 2>/dev/null || true)"
 
