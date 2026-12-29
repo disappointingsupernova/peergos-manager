@@ -144,71 +144,95 @@ log "Token generated."
 
 # ------------------------------------------------------------------ create the account
 
-# The Peergos signup API accepts a POST to /signup with the token.
-# The shell useradd command requires an existing logged-in user, so it cannot
-# be used to create the very first admin account.
-# Instead we use the HTTP signup endpoint that the token was generated for.
+# The Peergos shell is a REPL. When called with -peergos-url, -username and
+# PEERGOS_PASSWORD it logs in non-interactively, then presents a '> ' prompt.
+# We send 'useradd' as the first command, then respond to 'Re-enter password'
+# with the generated password.
 #
-# Peergos signup flow:
-#   POST /signup  with JSON: {"username": "...", "token": "..."}
-# The server returns the generated password in the response.
+# Interaction sequence:
+#   shell starts with flags -> '> '          -> send: useradd
+#   shell generates password, prints it      -> capture it
+#   'Re-enter password > '                   -> send: <generated password>
+#   shell confirms, exits
+#
+# We need a password to log the shell in. Since there is no existing admin,
+# we use a randomly generated throwaway password for the shell login itself
+# (the shell login is separate from the new account's password).
+# Actually: the shell -username/-PEERGOS_PASSWORD flags log in as an existing
+# user. For creating the very first account we cannot log in as anyone.
+# Instead, pass the signup token directly to useradd as a shell command argument.
+#
+# The correct invocation for a fresh server with no existing users:
+#   java -jar Peergos.jar shell useradd -peergos-url URL -signup-token TOKEN
+# The shell starts without logging in (no -username/-PEERGOS_PASSWORD),
+# presents '> ', we send nothing (useradd is the subcommand), and it
+# generates+prints the password then asks to re-enter it.
 
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"' EXIT
-out_file="$tmpdir/signup.out"
+
+in_pipe="$tmpdir/in"
+out_file="$tmpdir/out"
+mkfifo -m 600 "$in_pipe"
 
 SERVER_URL="http://127.0.0.1:$PEERGOS_HTTP_PORT"
 log "Using server: $SERVER_URL"
-log "Attempting signup via HTTP API..."
+log "Creating account '$USERNAME' via Peergos shell (dumb terminal mode)..."
 
-# Try the HTTP signup endpoint
-http_status="$(curl -s -o "$out_file" -w '%{http_code}' \
-  -X POST "$SERVER_URL/signup" \
-  -H 'Content-Type: application/json' \
-  -d "{\"username\":\"$USERNAME\",\"token\":\"$token\"}" 2>/dev/null || echo 000)"
+# Launch shell with the token flag but WITHOUT -username/-PEERGOS_PASSWORD
+# so it starts the REPL without trying to log in as an existing user.
+# shellcheck disable=SC2086
+sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
+  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" shell \
+  -peergos-url "$SERVER_URL" \
+  -username "$USERNAME" \
+  "$TOKEN_FLAG" "$token" \
+  <"$in_pipe" >"$out_file" 2>&1 &
+shell_pid=$!
 
-http_body="$(cat "$out_file" 2>/dev/null || true)"
-log "HTTP signup response ($http_status): $http_body"
+# Open the write end of the pipe (shell is already waiting on the read end)
+exec 8>"$in_pipe"
 
 GENERATED_PASSWORD=""
+SENT_PASSWORD=0
 
-if [[ $http_status == 200 ]] || printf '%s' "$http_body" | grep -qi 'password'; then
-  # Extract password from JSON response if present
-  GENERATED_PASSWORD="$(printf '%s' "$http_body" | grep -oP '(?<="password":")[^"]+' || true)"
-fi
+# The shell with -username and -signup-token goes straight to generating
+# the password. We just need to wait for 'Generated password:' then send
+# it back when 'Re-enter password' appears.
+for ((attempt=0; attempt<120; attempt++)); do
+  sleep 0.5
+  ! kill -0 "$shell_pid" 2>/dev/null && break
 
-# If HTTP API didn't work, fall back to shell useradd with a timeout
-if [[ -z $GENERATED_PASSWORD ]]; then
-  log "HTTP signup did not return a password (status $http_status). Trying shell useradd..."
-  log "Full HTTP response: $http_body"
+  content="$(cat "$out_file" 2>/dev/null || true)"
 
-  # shell useradd with a hard timeout to avoid hanging
-  # shellcheck disable=SC2086
-  timeout 30 sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-    "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" $SHELL_CMD \
-    -peergos-url "$SERVER_URL" \
-    -username "$USERNAME" \
-    "$TOKEN_FLAG" "$token" \
-    >"$out_file" 2>&1 || true
-
-  shell_output="$(cat "$out_file")"
-  log "shell useradd output:"
-  printf '%s\n' "$shell_output" | grep -viE 'password|token' | sed 's/^/  /' >&2
-
-  if printf '%s\n' "$shell_output" | grep -qi 'generated password'; then
-    pw_line="$(printf '%s\n' "$shell_output" | grep -i 'generated password' | head -n1)"
+  # Capture generated password
+  if [[ -z $GENERATED_PASSWORD ]] && printf '%s' "$content" | grep -qi 'generated password'; then
+    pw_line="$(printf '%s\n' "$content" | grep -i 'generated password' | head -n1)"
     GENERATED_PASSWORD="${pw_line##*Generated password:}"
     GENERATED_PASSWORD="${GENERATED_PASSWORD##*generated password:}"
     GENERATED_PASSWORD="${GENERATED_PASSWORD## }"
+    log "Shell generated a password (will be shown at the end)."
   fi
-fi
+
+  # Send the generated password back when asked to re-enter
+  if ((SENT_PASSWORD == 0)) && [[ -n $GENERATED_PASSWORD ]] && \
+     printf '%s' "$content" | grep -qi 're-enter password\|confirm password'; then
+    sleep 0.3
+    printf '%s\n' "$GENERATED_PASSWORD" >&8
+    SENT_PASSWORD=1
+    log "Sent: re-enter password."
+    exec 8>&-
+  fi
+done
+
+exec 8>&- 2>/dev/null || true
+wait "$shell_pid" 2>/dev/null || true
+shell_output="$(cat "$out_file" 2>/dev/null || true)"
 
 if [[ -z $GENERATED_PASSWORD ]]; then
-  log "Could not create account via HTTP API or shell useradd."
-  log "HTTP status: $http_status  HTTP body: $http_body"
-  log "Try manually:"
-  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar $SHELL_CMD -peergos-url $SERVER_URL -username $USERNAME $TOKEN_FLAG <token>"
-  die "Account creation failed."
+  log "Full shell output:"
+  printf '%s\n' "$shell_output" | sed 's/^/  /' >&2
+  die "Could not capture the generated password from shell output."
 fi
 
 log "Account '$USERNAME' created."
