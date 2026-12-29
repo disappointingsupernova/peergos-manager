@@ -50,21 +50,40 @@ systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null ||
   die "$SERVICE_NAME is not running. Start it first: systemctl start $SERVICE_NAME"
 
 # Confirm the commands we need exist in this version's help output.
-# Run as PEERGOS_USER so the help invocation uses the same environment as the daemon.
-peergos_help() {
+# Run as PEERGOS_USER with -log-to-console true so Peergos does not try to open
+# the log file in PEERGOS_PATH (which may be owned by root from a previous run).
+peergos_cmd() {
   sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-    "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" "$@" 2>&1 || true
+    "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" -log-to-console true "$@" 2>&1 || true
 }
 
-log "Checking CLI help for 'quota token create'..."
-if ! peergos_help quota | grep -q 'token'; then
-  die "'quota token' does not appear in this version's help. Check: java -jar Peergos.jar quota"
+log "Checking available CLI subcommands..."
+toplevel_help="$(peergos_cmd help 2>&1 || peergos_cmd 2>&1 || true)"
+log "Top-level help output:"
+printf '%s\n' "$toplevel_help" | sed 's/^/  /' >&2
+
+# Discover the token generation command. Peergos versions differ:
+#   newer: quota token create
+#   older: QuotaAdmin or similar
+TOKEN_CMD=""
+if printf '%s\n' "$toplevel_help" | grep -qi 'quota'; then
+  quota_help="$(peergos_cmd quota 2>&1 || true)"
+  if printf '%s\n' "$quota_help" | grep -qi 'token'; then
+    TOKEN_CMD="quota token create"
+    log "Token command: $TOKEN_CMD"
+  fi
+fi
+if [[ -z $TOKEN_CMD ]]; then
+  log "Could not identify token generation command from help output."
+  log "Please check the Peergos CLI manually:"
+  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar -log-to-console true help"
+  die "Cannot proceed without knowing the token command. See output above."
 fi
 
-log "Checking CLI help for 'shell'..."
-if ! peergos_help help 2>&1 | grep -qiE 'shell|useradd'; then
-  # Older versions may use a different subcommand name; warn but continue.
-  log "WARNING: 'shell' not found in help output. Will attempt anyway."
+# Discover the account creation command.
+SHELL_CMD="shell useradd"
+if ! printf '%s\n' "$toplevel_help" | grep -qiE 'shell|useradd'; then
+  log "WARNING: 'shell' not found in top-level help. Will attempt '$SHELL_CMD' anyway."
 fi
 
 # ------------------------------------------------------------------ gather inputs
@@ -93,10 +112,11 @@ log "Creating administrator account '$USERNAME'."
 # ------------------------------------------------------------------ generate signup token
 
 log "Generating single-use signup token..."
-# Run as PEERGOS_USER. Capture only the token line; nothing else is kept.
+# Run as PEERGOS_USER with -log-to-console true to avoid log file permission issues.
+# shellcheck disable=SC2086
 token_output="$(sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" quota token create 2>&1)" || {
-  log "quota token create output: $token_output"
+  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" -log-to-console true $TOKEN_CMD 2>&1)" || {
+  log "Token command output: $token_output"
   die "Failed to generate a signup token"
 }
 
@@ -126,8 +146,9 @@ mkfifo -m 600 "$pipe"
 pipe_pid=$!
 
 log "Creating account '$USERNAME' via Peergos shell..."
+# shellcheck disable=SC2086
 shell_output="$(sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" shell useradd <"$pipe" 2>&1)" || {
+  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" -log-to-console true $SHELL_CMD <"$pipe" 2>&1)" || {
   wait "$pipe_pid" 2>/dev/null || true
   # Scrub any accidental password echo from the output before logging.
   safe_output="$(printf '%s\n' "$shell_output" | sed "s/${PASSWORD}/[REDACTED]/g")"
