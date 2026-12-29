@@ -49,6 +49,18 @@ command -v "$JAVA_BIN" >/dev/null || die "Java not found: $JAVA_BIN"
 systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null ||
   die "$SERVICE_NAME is not running. Start it first: systemctl start $SERVICE_NAME"
 
+# Fix log file ownership in PEERGOS_PATH. Peergos initialises its file logger before
+# processing -log-to-console, so if any log file is owned by root (from a previous
+# invocation as root) every subsequent sudo -u PEERGOS_USER invocation fails.
+for logfile in "$PEERGOS_PATH"/peergos.*.log*; do
+  [[ -f $logfile ]] || continue
+  owner="$(stat -c '%U' "$logfile" 2>/dev/null || true)"
+  if [[ $owner != "$PEERGOS_USER" ]]; then
+    log "Fixing ownership of $logfile (was $owner)"
+    chown "$PEERGOS_USER:$PEERGOS_USER" "$logfile"
+  fi
+done
+
 # Confirm the commands we need exist in this version's help output.
 # Run as PEERGOS_USER with -log-to-console true so Peergos does not try to open
 # the log file in PEERGOS_PATH (which may be owned by root from a previous run).
