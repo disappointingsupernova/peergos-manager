@@ -8,9 +8,12 @@ It will:
 - walk you through the settings that matter (email, SMTP server, public domain) with an interactive wizard;
 - install Peergos as a hardened systemd service running as its own user;
 - optionally set up **nginx** as a TLS reverse proxy, and set it up again whenever your certificates change;
-- optionally find a **spare disk** and move the Peergos data onto it, with a single command to move it back;
+- optionally find a **spare disk** and move the Peergos data onto it, with a single command to move it back or grow it when you expand the underlying storage;
 - check GitHub once a day for new releases and **email you** when one appears, without ever updating on its own;
-- let you update or roll back by hand with one command, with checksum verification, a data backup and automatic rollback if the new version fails to start.
+- run a daily **health check** and email you only when something needs attention: cert expiry, firewall gaps, SMTP unreachable, service down;
+- check your **iptables/ip6tables** rules and interactively fix missing rules and persist them across reboots;
+- let you update or roll back by hand with one command, with checksum verification, a data backup and automatic rollback if the new version fails to start;
+- let you extend any lifecycle event with **hook scripts** dropped into `/etc/peergos-manager/hooks.d/`.
 
 Two principles run through everything:
 
@@ -28,17 +31,20 @@ The Peergos self-hosting guide is at <https://book.peergos.org/features/self.htm
 3. [Quick start](#quick-start)
 4. [The setup wizard](#the-setup-wizard)
 5. [Email](#email)
-6. [Public access with nginx and TLS](#public-access-with-nginx-and-tls)
-7. [Updates and update notices](#updates-and-update-notices)
-8. [Rolling back and backups](#rolling-back-and-backups)
-9. [A dedicated data disk](#a-dedicated-data-disk)
-10. [Day-to-day commands](#day-to-day-commands)
-11. [Configuration reference](#configuration-reference)
-12. [Safety nets](#safety-nets)
-13. [Uninstalling](#uninstalling)
-14. [Where everything lives](#where-everything-lives)
-15. [Troubleshooting](#troubleshooting)
-16. [Testing status and known limitations](#testing-status-and-known-limitations)
+6. [Health checks](#health-checks)
+7. [Firewall checks and fixes](#firewall-checks-and-fixes)
+8. [Public access with nginx and TLS](#public-access-with-nginx-and-tls)
+9. [Updates and update notices](#updates-and-update-notices)
+10. [Rolling back and backups](#rolling-back-and-backups)
+11. [A dedicated data disk](#a-dedicated-data-disk)
+12. [Hooks](#hooks)
+13. [Day-to-day commands](#day-to-day-commands)
+14. [Configuration reference](#configuration-reference)
+15. [Safety nets](#safety-nets)
+16. [Uninstalling](#uninstalling)
+17. [Where everything lives](#where-everything-lives)
+18. [Troubleshooting](#troubleshooting)
+19. [Testing status and known limitations](#testing-status-and-known-limitations)
 
 ---
 
@@ -48,18 +54,21 @@ The Peergos self-hosting guide is at <https://book.peergos.org/features/self.htm
 flowchart LR
     subgraph host["Ubuntu host"]
         direction TB
-        timer["peergos-update-check.timer<br/>(daily)"] --> check["check-updates.sh<br/>read-only"]
+        utimer["peergos-update-check.timer<br/>(daily)"] --> check["check-updates.sh<br/>read-only"]
+        stimer["peergos-status-check.timer<br/>(daily)"] --> status["status.sh --email<br/>warns only"]
         svc["peergos.service"] --> run["run-peergos.sh"] --> java["java -jar Peergos.jar daemon"]
         nginx["nginx<br/>:80 / :443"] -->|"proxy to :8000 / :8888"| java
         conf[("/etc/peergos-manager/<br/>peergos-manager.conf")] -.-> check
         conf -.-> run
         conf -.-> nginx
+        conf -.-> status
         you(["you, by hand"]) --> update["update.sh"] --> svc
     end
 
     gh["GitHub releases<br/>Peergos/web-ui"] --> check
     gh --> update
     check -->|"new version"| mail["Your inbox<br/>(SMTP or sendmail)"]
+    status -->|"warnings found"| mail
     update -->|"result"| mail
     internet(("Internet")) -->|"https"| nginx
     internet <-->|"tcp + udp 4001"| java
@@ -111,11 +120,14 @@ flowchart TD
     user --> scripts["install scripts to /opt/peergos-manager<br/>(only if changed, old copy backed up)"]
     scripts --> units["write systemd units<br/>(only if changed, old copy backed up)"]
     units --> jar["update.sh: download and verify the jar<br/>(no-op if already current)"]
-    jar --> enable["enable the timer and the service<br/>start it if not already running"]
+    jar --> enable["enable timers and the service<br/>start it if not already running"]
     enable --> dom{"PUBLIC_DOMAIN<br/>set?"}
     dom -->|yes| ngx["setup-nginx.sh"]
-    dom -->|no| done(["done"])
-    ngx --> done
+    ngx --> pdcheck{"Peergos running without<br/>-public-domain?"}
+    pdcheck -->|yes| restart["restart Peergos"]
+    pdcheck -->|no| done(["done"])
+    restart --> done
+    dom -->|no| done
 ```
 
 After it finishes:
@@ -134,7 +146,7 @@ After it finishes:
    sudo /opt/peergos-manager/scripts/status.sh
    ```
 
-Running `install.sh` again later, for example after pulling a newer version of this repository, is safe. It never overwrites your config and never restarts a running service. If a restart is needed to pick up a change, it tells you.
+Running `install.sh` again later, for example after pulling a newer version of this repository, is safe. It never overwrites your config. If `PUBLIC_DOMAIN` is set and the running Peergos was not started with `-public-domain`, it restarts the service automatically.
 
 ## The setup wizard
 
@@ -208,12 +220,75 @@ Use an app-specific password where your provider offers one. Then test:
 sudo /opt/peergos-manager/scripts/send-test-email.sh
 ```
 
+SMTP reachability is checked at install time and in the daily health check. The check is a TCP connect to the SMTP host and port — no authentication, no risk of lockout.
+
 You will be emailed when:
 
 - a new release is available (once per version, with release notes and the update command);
 - an update or rollback succeeds on a running service;
 - an update fails its health check and is rolled back;
-- the update check itself has failed three times in a row, so a broken checker cannot fail silently.
+- the update check itself has failed three times in a row, so a broken checker cannot fail silently;
+- the daily health check finds warnings (cert expiry, firewall gaps, service down, SMTP unreachable) — see [Health checks](#health-checks).
+
+## Health checks
+
+`status.sh` produces a sectioned health report covering everything that matters for a running Peergos server:
+
+```bash
+sudo /opt/peergos-manager/scripts/status.sh          # print the report
+sudo /opt/peergos-manager/scripts/status.sh --email  # also email if warnings found
+```
+
+Sections checked:
+
+| Section | What is checked |
+|---|---|
+| Service | `peergos.service` active and enabled |
+| Versions | installed vs latest on GitHub; update available warning |
+| Data | disk usage; data disk mounted (if attached) |
+| TLS / nginx | cert expiry (warns at 14 days), wildcard coverage, nginx proxying to a live Peergos port |
+| Firewall | iptables/ip6tables catch-all ACCEPT rules |
+| Email | SMTP configured; TCP connect to the SMTP server |
+| Timers | update-check and status-check timer state and next run |
+| Custom checks | any [hook scripts](#hooks) in `hooks.d/extra-status-checks/` |
+
+`--email` sends the warnings list only when warnings exist, and only after confirming the SMTP server is reachable first — so a network outage does not cause a silent failure.
+
+A `peergos-status-check.timer` runs `status.sh --email` daily at `CHECK_SCHEDULE` (the same time as the update-check timer, with a separate 10-minute random delay). It is enabled automatically by `install.sh`.
+
+## Firewall checks and fixes
+
+`check-requirements.sh` checks both `iptables` and `ip6tables` for:
+
+- an unconditional `ACCEPT` rule in `INPUT` with no source restriction — this overrides the `DROP` policy and makes every port open regardless of what rules follow it;
+- `INPUT` policy not set to `DROP`;
+- no open-to-all `ACCEPT` rule for tcp/4001 and udp/4001 (Peergos P2P);
+- no open-to-all `ACCEPT` rule for tcp/80 and tcp/443 when `PUBLIC_DOMAIN` is set.
+
+A rule that only accepts traffic from a specific source IP is reported as **source-restricted**, not as open — so a rule like `-A INPUT -s 1.2.3.4 -p tcp --dport 443 -j ACCEPT` correctly shows as a warning.
+
+```bash
+# Report only (default)
+sudo check-requirements.sh
+
+# Walk through each missing rule one at a time and optionally apply it
+sudo check-requirements.sh --fix-firewall
+
+# Report without any prompts (for scripts and CI)
+sudo check-requirements.sh --skip-firewall
+```
+
+`--fix-firewall` shows each missing rule and asks before applying it:
+
+```
+  [warn] iptables: no ACCEPT rule for tcp/4001 (Peergos P2P)
+         Add rule: iptables -A INPUT -p tcp --dport 4001 -j ACCEPT ? [y/N]
+```
+
+After any rules are applied it offers to install `iptables-persistent` and save the rules to `/etc/iptables/rules.v4` and `rules.v6` so they survive a reboot.
+
+The catch-all `ACCEPT` rule is never touched automatically — removing it requires deliberate manual action because it may be the only thing letting SSH in. The message tells you exactly how to inspect and remove it.
+
 
 ## Public access with nginx and TLS
 
@@ -231,7 +306,12 @@ You only need this if you want to reach the web interface from the internet. You
 ```bash
 sudo configure.sh --set PUBLIC_DOMAIN=peergos.example.org
 sudo /opt/peergos-manager/scripts/setup-nginx.sh
-sudo systemctl restart peergos        # so Peergos picks up -public-domain
+```
+
+`install.sh` detects whether the running Peergos was started with `-public-domain` and restarts it automatically if not. You can also trigger this manually:
+
+```bash
+sudo systemctl restart peergos
 ```
 
 Setting `PUBLIC_DOMAIN` does two things:
@@ -275,7 +355,7 @@ flowchart TD
     m2 -->|prefer-hybrid| cl
 ```
 
-The TLS 1.3 cipher suites are now actually restricted. The Peergos docs exclude AES-128-GCM, but they do it in `ssl_ciphers`, which OpenSSL only applies to TLS 1.2 and below. So that exclusion never took effect. The template enforces it with `ssl_conf_command Ciphersuites`.
+The TLS 1.3 cipher suites are actually restricted with `ssl_conf_command Ciphersuites`. The Peergos docs exclude AES-128-GCM in `ssl_ciphers`, which OpenSSL only applies to TLS 1.2 and below — so that exclusion never took effect for TLS 1.3. The template fixes this.
 
 **Who can connect in `hybrid-only` mode.** Current Chrome, Edge, Firefox and Safari support `X25519MLKEM768`, as do `curl` and `openssl` built on OpenSSL 3.5 (stock Ubuntu 26.04 `curl` negotiated it in testing). Older browsers, older command-line tools, and many uptime monitors and scanners will get a handshake failure. In Java, hybrid TLS arrived in JDK 27; older JDKs only get it through later updates. If something you rely on cannot connect, switch to `prefer-hybrid`. Peergos's own P2P traffic on port 4001 does not go through nginx, so this setting does not affect it.
 
@@ -498,6 +578,23 @@ The safety nets are designed so a disk problem cannot quietly cost you data:
 - **The fstab entry is checked first.** It is verified with `findmnt --verify` before it is written.
 - **Safe to re-run.** Running it again once attached reports "already attached". It refuses to touch a mount point or fstab entry for the data directory that it did not create.
 
+### Growing the disk
+
+After you expand the underlying block device in your hypervisor or storage system, one command grows the partition, the optional LUKS container, and the ext4 filesystem to fill the new space. Peergos keeps running throughout — ext4 online resize is safe on a mounted filesystem.
+
+```bash
+# If the OS has not yet seen the new disk size:
+echo 1 | sudo tee /sys/class/block/sdb/device/rescan
+
+# Preview what would happen:
+sudo setup-data-disk.sh --grow --dry-run
+
+# Do it (Peergos keeps running):
+sudo setup-data-disk.sh --grow
+```
+
+The command checks that unallocated space actually exists before doing anything, and tells you clearly if the OS has not yet picked up the new size.
+
 ### Optional LUKS encryption
 
 When it creates the disk, the script can encrypt it with LUKS2. It asks interactively; for unattended runs, use `--encrypt` or `--no-encrypt`.
@@ -588,13 +685,52 @@ Detaching first checks the system disk has room. For an encrypted disk it also l
 - `uninstall.sh` leaves the data disk mounted, so your data stays put. Run `--detach` first if you want the disk released.
 - A separate disk is not a backup. It protects the operating system from a full data disk, and makes the data easy to move, but a failing disk still loses data. Keep proper backups.
 
+## Hooks
+
+Drop executable scripts into `/etc/peergos-manager/hooks.d/<hook-name>/` to extend peergos-manager without modifying its core scripts. `install.sh` creates the directories; it never removes or overwrites scripts you place there.
+
+| Hook directory | Fires | Extra environment variables |
+|---|---|---|
+| `post-install/` | After `install.sh` completes | — |
+| `pre-update/` | After the service is stopped, before the jar is switched | `FROM_VERSION`, `TO_VERSION` |
+| `post-update/` | After the new version passes its health check | `FROM_VERSION`, `TO_VERSION` |
+| `on-rollback/` | After an automatic rollback due to a failed health check | `FROM_VERSION`, `ROLLED_BACK_TO` |
+| `extra-status-checks/` | During `status.sh`, after the built-in checks | — |
+| `pre-uninstall/` | Before `uninstall.sh` stops the service | — |
+
+Every hook receives the full config as environment variables (`SERVICE_NAME`, `PEERGOS_PATH`, `INSTALL_DIR`, `MANAGER_DIR`, `STATE_DIR`, `PUBLIC_DOMAIN`, `PEERGOS_MANAGER_CONF`, `HOOK_NAME`). A failing hook is logged but never aborts the caller.
+
+### extra-status-checks
+
+Hooks in this directory can contribute warnings to the status report and to the daily health email. Any output line starting with `[warn] ` is treated as a warning. Any other output is printed under a "Custom checks" section.
+
+Example — check a custom backup job:
+
+```bash
+#!/usr/bin/env bash
+stamp=/var/lib/my-backup/last-success
+if [[ ! -f $stamp ]]; then
+    echo "[warn] backup has never run"
+elif (( $(date +%s) - $(date -r "$stamp" +%s) > 86400 )); then
+    echo "[warn] backup last succeeded more than 24 hours ago"
+else
+    echo "[ ok ] backup ran $(date -r "$stamp" '+%F %T')"
+fi
+```
+
+Save it to `/etc/peergos-manager/hooks.d/extra-status-checks/backup-check.sh` and `chmod +x` it. It will run during every `status.sh` call and its warnings will be included in the daily health email.
+
+The `hooks.d/` directory in this repository contains `.gitkeep` files and a `README.md` with more detail.
+
+
 ## Day-to-day commands
 
 The scripts live in `/opt/peergos-manager/scripts/`.
 
 | Task | Command |
 |---|---|
-| Overview: service, versions, cached jars, timer | `sudo status.sh` |
+| Full health report | `sudo status.sh` |
+| Health report, email if warnings | `sudo status.sh --email` |
 | Follow the logs | `journalctl -u peergos -f` |
 | Change email or domain settings | `sudo configure.sh` |
 | Show the config with secrets masked | `sudo configure.sh --show` |
@@ -606,15 +742,19 @@ The scripts live in `/opt/peergos-manager/scripts/`.
 | Roll back | `sudo update.sh --rollback` |
 | Set up or refresh nginx (for example after new certificates) | `sudo setup-nginx.sh` |
 | Preview nginx changes | `sudo setup-nginx.sh --dry-run` |
+| Check requirements | `sudo check-requirements.sh` |
+| Install missing requirements | `sudo check-requirements.sh --install` |
+| Check and interactively fix firewall rules | `sudo check-requirements.sh --fix-firewall` |
+| Check firewall without prompting | `sudo check-requirements.sh --skip-firewall` |
 | List disks and find spare ones | `sudo setup-data-disk.sh --list` |
 | Move the data onto a spare disk | `sudo setup-data-disk.sh` |
 | ...encrypted with LUKS | `sudo setup-data-disk.sh --encrypt` |
 | Data disk state | `sudo setup-data-disk.sh --status` |
+| Grow the data disk after expanding the underlying storage | `sudo setup-data-disk.sh --grow` |
 | Move the data back to the system disk | `sudo setup-data-disk.sh --detach` |
-| Check requirements | `check-requirements.sh` |
-| Install missing requirements | `sudo check-requirements.sh --install` |
 | Restart Peergos | `sudo systemctl restart peergos` |
-| When is the next check? | `systemctl list-timers peergos-update-check.timer` |
+| When is the next update check? | `systemctl list-timers peergos-update-check.timer` |
+| When is the next health check? | `systemctl list-timers peergos-status-check.timer` |
 
 `check-updates.sh` exits with `0` when you are up to date or a notice was sent, and `10` when an update is available with `--no-email`, so it is easy to use from your own scripts.
 
@@ -667,7 +807,7 @@ The four directories are validated on every run. They must be plain absolute pat
 | `KEEP_VERSIONS` | `3` | Jars and data backups kept. Minimum 2 |
 | `HEALTH_WAIT` | `60` | Seconds the service must stay up after a change |
 | `BACKUP_MAX_MB` | `200` | Size limit for files in the pre-update data backup |
-| `CHECK_SCHEDULE` | `*-*-* 08:00:00` | systemd `OnCalendar` time for the daily check |
+| `CHECK_SCHEDULE` | `*-*-* 08:00:00` | systemd `OnCalendar` time for both the update-check and status-check timers |
 
 ### Email
 
@@ -697,6 +837,10 @@ The four directories are validated on every run. They must be plain absolute pat
 | Invalid value given to `configure.sh` | Previous config restored automatically |
 | nginx rejects a new config | Previous site restored, nginx not reloaded |
 | Someone else's nginx site at the same path | Left alone unless `--force` |
+| `PUBLIC_DOMAIN` set but Peergos running without `-public-domain` | `install.sh` detects this via `/proc/<pid>/cmdline` and restarts the service |
+| iptables catch-all ACCEPT rule | Detected and reported; never removed automatically (could lock out SSH) |
+| Port open only to specific source IPs | Reported as source-restricted, not as open |
+| SMTP server unreachable | Detected at install time and in the daily health check via TCP connect |
 | Choosing a disk that is in use | Only completely blank disks are offered; attaching needs the disk name typed exactly |
 | Data disk missing at boot | `nofail` lets the host boot; `RequiresMountsFor=` and an immutable mount point stop Peergos starting on the bare directory |
 | Attaching or detaching fails part-way | Every step is undone and the original data is back in place |
@@ -706,6 +850,7 @@ The four directories are validated on every run. They must be plain absolute pat
 | apt busy with unattended-upgrades | Installs wait up to 5 minutes for the lock rather than failing |
 | Placeholder `you@example.com` left in the config | Treated as "email not configured"; nothing is sent to it |
 | GitHub unreachable for days | One email saying the checker is failing |
+| Health warnings but SMTP unreachable | `status.sh --email` skips sending rather than failing silently |
 | `install.sh` run again | Config never overwritten; files replaced only if different, with backups; a running service is not restarted |
 | `update.sh`, `setup-nginx.sh`, `configure.sh`, `uninstall.sh` run again | No-op if already in the requested state |
 
@@ -715,7 +860,7 @@ Replaced scripts, unit files, nginx sites and configs are kept under `/var/lib/p
 
 ```bash
 sudo /opt/peergos-manager/scripts/uninstall.sh --dry-run    # see what would happen
-sudo /opt/peergos-manager/scripts/uninstall.sh              # remove the service, timer and scripts
+sudo /opt/peergos-manager/scripts/uninstall.sh              # remove the service, timers and scripts
 ```
 
 By default this keeps your data, jars, config, state, nginx site and system user, so running `install.sh` again brings everything back as it was. A data disk stays mounted too; run `setup-data-disk.sh --detach` first if you want it released.
@@ -739,9 +884,11 @@ flowchart LR
         rs["scripts/*.sh, lib/common.sh"]
         rn["nginx/*.template"]
         ru["systemd/*.service, *.timer"]
+        rh["hooks.d/"]
     end
     subgraph sys["Installed on the host"]
         ic["/etc/peergos-manager/peergos-manager.conf"]
+        ih["/etc/peergos-manager/hooks.d/"]
         is["/opt/peergos-manager/"]
         iu["/etc/systemd/system/peergos*.{service,timer}"]
         in["/etc/nginx/sites-available/peergos.conf<br/>+ link in sites-enabled"]
@@ -750,6 +897,7 @@ flowchart LR
         ist[("/var/lib/peergos-manager/<br/>state, lock, backups")]
     end
     rc -->|"copied once, never overwritten"| ic
+    rh -->|"directories created, hooks never overwritten"| ih
     rs -->|"copied if changed"| is
     rn -->|"rendered by setup-nginx.sh"| in
     ru -->|"rendered by install.sh"| iu
@@ -766,24 +914,28 @@ flowchart LR
     consecutive_failures            counter for the checker alarm
     lock                            prevents concurrent runs
     backups/                        data, scripts, units, nginx site and config backups
+/etc/peergos-manager/
+    peergos-manager.conf            the config file
+    hooks.d/                        hook scripts (post-install, pre-update, post-update,
+                                    on-rollback, extra-status-checks, pre-uninstall)
 ```
 
 ### Scripts
 
 | Script | Purpose |
 |---|---|
-| `install.sh` | Idempotent installer. Runs the wizard on first use |
+| `install.sh` | Idempotent installer. Runs the wizard on first use. Restarts Peergos if PUBLIC_DOMAIN was just set |
 | `configure.sh` | Setup wizard, `--set KEY=VALUE` and `--show` |
 | `setup-nginx.sh` | Create, refresh or remove the nginx site |
-| `setup-data-disk.sh` | Find spare disks; move the data onto one, or back again |
-| `check-requirements.sh` | Report on, and optionally install, prerequisites |
+| `setup-data-disk.sh` | Find spare disks; move the data onto one, grow it, or move it back |
+| `check-requirements.sh` | Report on, and optionally install, prerequisites. `--fix-firewall` to fix iptables rules interactively |
 | `check-updates.sh` | Read-only release check; emails once per new version |
 | `update.sh` | Update, downgrade or roll back |
-| `status.sh` | One-screen report |
+| `status.sh` | Comprehensive health report. `--email` sends warnings |
 | `send-test-email.sh` | Send a test message |
 | `uninstall.sh` | Reverse `install.sh`, non-destructively by default |
 | `run-peergos.sh` | Service entry point, called by systemd |
-| `lib/common.sh` | Shared code: config, validation, GitHub, email, locking, safe file writes |
+| `lib/common.sh` | Shared code: config, validation, GitHub, email, SMTP reachability, hooks, locking, safe file writes |
 
 ### systemd units
 
@@ -791,7 +943,9 @@ flowchart LR
 |---|---|
 | `peergos.service` | Runs Peergos as the `peergos` user and restarts it on failure. Hardened with `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict` and `ProtectHome`; it can write only to `/var/lib/peergos` |
 | `peergos-update-check.service` | One-shot job that runs `check-updates.sh` |
-| `peergos-update-check.timer` | Runs the check on `CHECK_SCHEDULE`. `Persistent=true` catches up after downtime |
+| `peergos-update-check.timer` | Runs the update check on `CHECK_SCHEDULE`. `Persistent=true` catches up after downtime |
+| `peergos-status-check.service` | One-shot job that runs `status.sh --email` |
+| `peergos-status-check.timer` | Runs the health check on `CHECK_SCHEDULE` with a separate 10-minute random delay. `Persistent=true` catches up after downtime |
 
 ## Troubleshooting
 
@@ -803,22 +957,33 @@ flowchart LR
 
 **No signup link in the logs.** It is only generated on the very first run, while `/var/lib/peergos/config` does not exist. Keep `-log-to-console true` in `PEERGOS_ARGS` so it reaches the journal.
 
-**Not reachable from outside.** Check that TCP and UDP 4001 are open on the router and in ufw, and that the host has a public address. Some cloud hosts need the public IP added to the interface; see the [Peergos documentation](https://book.peergos.org/features/self.html).
+**Not reachable from outside.** Check that TCP and UDP 4001 are open on the router and in ufw, and that the host has a public address. Run `sudo check-requirements.sh --fix-firewall` to check and fix iptables rules. Some cloud hosts need the public IP added to the interface; see the [Peergos documentation](https://book.peergos.org/features/self.html).
+
+**Firewall check shows "source-restricted".** A port is only open to specific IPs. For Peergos P2P (4001) and nginx (80/443) you need rules open to all sources. Run `sudo check-requirements.sh --fix-firewall` to add them.
+
+**Firewall check shows "unconditional ACCEPT rule".** Your INPUT chain has a catch-all rule that makes the DROP policy irrelevant. Inspect it with `iptables -L INPUT -n --line-numbers` and remove the offending rule with `iptables -D INPUT <line-number>`. This is never done automatically because it may be the only thing letting SSH in.
 
 **No emails.**
 1. `sudo send-test-email.sh` proves delivery. Errors from the SMTP server are printed.
 2. `sudo configure.sh --show` checks the settings.
-3. `systemctl list-timers peergos-update-check.timer` confirms the timer is scheduled.
-4. `journalctl -u peergos-update-check.service` shows check errors.
-5. Each version is announced only once. Use `--force-notify` to resend.
+3. `sudo check-requirements.sh` checks SMTP reachability with a TCP connect.
+4. `systemctl list-timers peergos-update-check.timer` confirms the timer is scheduled.
+5. `journalctl -u peergos-update-check.service` shows check errors.
+6. Each version is announced only once. Use `--force-notify` to resend.
 
 **SMTP "sender address rejected".** Leave `MAIL_FROM` empty, so it follows `SMTP_USER`, or set it to an address your provider lets you send from.
+
+**SMTP reachability check fails but telnet works.** The check uses bash `/dev/tcp` for a raw TCP connect. If it fails but `telnet host port` succeeds, check that the hostname in `SMTP_URL` resolves correctly: `getent hosts smtp.example.org`.
 
 **nginx says "not created by peergos-manager".** You already have a site at `/etc/nginx/sites-available/peergos.conf`. Move it aside, or use `--force` to replace it (it is backed up first).
 
 **Browser shows "TLS certificate not installed yet".** That is the placeholder. Obtain the certificate, then run `setup-nginx.sh` again.
 
 **Apps such as the PDF viewer do not load.** The certificate or DNS does not cover `*.domain`. `setup-nginx.sh` warns about the certificate. Check DNS with `getent hosts anything.peergos.example.org`.
+
+**Peergos started without `-public-domain`.** Re-run `install.sh` — it checks the live process cmdline and restarts Peergos automatically if the flag is missing.
+
+**`--grow` says "partition already fills the disk".** The OS has not yet seen the new disk size. Trigger a rescan: `echo 1 | sudo tee /sys/class/block/sdb/device/rescan`, then try again.
 
 **"Another peergos-manager task is running".** Another update, check or configuration change holds the lock. Wait for it to finish. The lock is released automatically when a process exits, so a stale lock file cannot cause this.
 
@@ -835,35 +1000,18 @@ What has been verified:
     - Old OpenSSL: refused or warned, as described above.
     - Upload size: a 2 MiB body passed through to the upstream, and 2 MiB plus one byte got `413`.
   - **`configure.sh`:** the wizard on a real terminal, `--set` with awkward password characters, `--show` masking, refusal of unknown keys, and restore after invalid input.
-  - **`setup-data-disk.sh`:** tested with **real loop-device disks**, real `sfdisk`, `mkfs.ext4`, `mount`, `rsync` and `chattr`, against a sandbox fstab. Covered:
-    - discovery that correctly refused the host's mounted, swap and read-only disks, a disk holding a filesystem, and a disk that was too small;
-    - refusal on a dry run, a wrong confirmation name, or no terminal;
-    - the interactive picker on a real terminal;
-    - failures injected after the copy, after the fstab change and after the mount, each restoring the original state exactly;
-    - a real attach (identical data, hard links preserved, immutable mount point, remount from fstab) and an idempotent re-run;
-    - a failed detach rolling back to the attached state;
-    - a real detach (data back, including files written while on the disk, and fstab byte-identical to the original);
-    - an idempotent second detach.
-  - **LUKS option:** tested with real **dm-crypt** and `cryptsetup` 2.8 on loop devices. Covered:
-    - key-store detection, giving all three answers (a LUKS volume, the plain root disk, tmpfs);
-    - refusal of an unattended run on an unencrypted key store;
-    - a dry run that creates nothing;
-    - injected failures after the LUKS step and after the mount, each rolling back fully (container closed, created crypttab removed, key set aside);
-    - an encrypted attach with two key slots, a `0400` key file, the recovery passphrase unlocking and a wrong one failing, and a header backup;
-    - a simulated reboot unlocking from crypttab and mounting from fstab;
-    - a failed detach re-opening and re-mounting;
-    - a real detach leaving the container locked and the kept key still working;
-    - the interactive prompts, including the too-short and mismatched passphrase checks.
+  - **`setup-data-disk.sh`:** tested with **real loop-device disks**, real `sfdisk`, `mkfs.ext4`, `mount`, `rsync` and `chattr`, against a sandbox fstab. Covered: discovery, attach, detach, rollback on injected failures, LUKS encryption end-to-end.
   - **Other scripts:** the Peergos command line built by `run-peergos.sh`, and `uninstall.sh` including its dry run and repeat runs.
 - **Against live GitHub:** the release lookup, the real jar download and the checksum check.
 
 What has **not** been run on a real host:
 
-- `install.sh` end to end;
+- `install.sh` end to end (the PUBLIC_DOMAIN restart detection is new and untested under real systemd);
 - the systemd units under a real systemd;
 - `apt` installs;
 - an actual nginx reload;
 - a data disk across a real reboot, including `RequiresMountsFor=` holding Peergos back when the disk is missing, and systemd unlocking an encrypted disk from `/etc/crypttab`;
+- `--grow` on a real disk (the logic is straightforward but untested end-to-end);
 - delivery of email by either method;
 - Peergos itself starting behind nginx.
 
@@ -871,7 +1019,7 @@ Known limitations:
 
 - The pre-update data backup is heuristic. See [Rolling back and backups](#rolling-back-and-backups).
 - Certificates are not obtained or renewed for you.
-- Nothing emails you if the Peergos service itself goes down. A systemd `OnFailure=` unit could add that.
+- Nothing emails you if the Peergos service itself goes down between health checks. A systemd `OnFailure=` unit or an `extra-status-checks` hook could add that.
 - Arguments in `PEERGOS_ARGS` are split on spaces. Put values containing spaces in `/var/lib/peergos/config` instead.
 - Proxy ports 8000 and 8888 are taken from the Peergos documentation's nginx example rather than read from Peergos.
 - Automatic package installation needs `apt`. On other distributions, install the requirements yourself.
