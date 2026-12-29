@@ -1,19 +1,31 @@
 #!/usr/bin/env bash
 # Install, update, downgrade or roll back Peergos.jar. Run manually; never run by a timer.
-#   update.sh                    install the latest release (no-op if already installed)
-#   update.sh --version 1.44.0   install a specific release (uses the local cache if present)
-#   update.sh --rollback         go back to the newest cached version older than the current one
-#   update.sh --dry-run          show what would happen, change nothing
-#   update.sh --force            reinstall even if the version matches
+#
+# Usage: sudo update.sh [--dry-run] [--version VERSION | --rollback] [--force]
+#
+# Options:
+#   (none)              install the latest release (no-op if already current)
+#   --version VERSION   install a specific version, e.g. 1.44.0. Uses the local cache if
+#                       the jar is already verified; otherwise downloads and verifies it.
+#   --rollback          switch to the newest cached version older than the current one.
+#                       No network access needed.
+#   --dry-run           show what would happen without changing anything
+#   --force             reinstall even if the version already matches
 #
 # Safety nets:
-#   * jar sha256 must match the digest GitHub publishes, otherwise nothing is changed
-#   * every verified jar stays cached (KEEP_VERSIONS) so any version change can be undone
-#   * small data files (config, sqlite dbs) are copied to $STATE_DIR/backups before switching
-#   * if the service does not stay up for HEALTH_WAIT seconds, the previous jar is restored
-#   * if this script is interrupted or fails while the service is stopped, it is restarted
-#     (on the previous jar if the switch had already happened)
-#   * safe to re-run at any point; a repeat run converges on the same end state
+#   * the jar sha256 must match the digest GitHub publishes; nothing is changed otherwise
+#   * releases that publish no digest are refused entirely
+#   * every verified jar is cached (up to KEEP_VERSIONS, default 3) so any version can be
+#     rolled back to without a network connection
+#   * small data files at the top of PEERGOS_PATH are backed up before each version switch
+#   * if the service does not stay up for HEALTH_WAIT seconds after starting, the previous
+#     jar is restored and the service is restarted on it
+#   * if interrupted or killed while the service is stopped, the service is restarted
+#     (on the previous jar if the symlink had already been switched)
+#   * only one update task runs at a time (flock)
+#
+# Hooks: pre-update, post-update and on-rollback scripts in
+#   /etc/peergos-manager/hooks.d/ are run at the appropriate points.
 set -euo pipefail
 SCRIPT_NAME=update
 # shellcheck source=../lib/common.sh
@@ -28,7 +40,7 @@ while (($#)); do
     --rollback) ROLLBACK=1; shift ;;
     --dry-run) DRY=1; shift ;;
     --force) FORCE=1; shift ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
 done

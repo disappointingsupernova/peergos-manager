@@ -1,9 +1,34 @@
 #!/usr/bin/env bash
-# Verify (and optionally install) everything Peergos needs on this host. Targets Ubuntu (apt).
-#   check-requirements.sh                report only, changes nothing
-#   check-requirements.sh --install      apt-install whatever is missing (needs root; idempotent)
-#   check-requirements.sh --fix-firewall prompt to add each missing iptables rule and persist
-#   check-requirements.sh --skip-firewall check and report firewall state, never prompt to fix
+# Verify (and optionally fix) everything Peergos needs on this host.
+#
+# Usage: sudo check-requirements.sh [--install] [--fix-firewall | --skip-firewall]
+#
+# Options:
+#   (none)           report only — checks everything and prints [ ok ] / [warn] / [FAIL] lines.
+#                    Changes nothing. Safe to run as any user (firewall checks need root).
+#   --install        apt-install any missing tools and Java. Idempotent.
+#   --fix-firewall   after reporting, walk through each missing iptables/ip6tables rule one at
+#                    a time and ask before applying it. After any rules are added, offers to
+#                    install iptables-persistent and save the rules so they survive a reboot.
+#   --skip-firewall  report firewall state without ever prompting to fix (useful in scripts/CI).
+#
+# --fix-firewall and --skip-firewall are mutually exclusive.
+#
+# Sections checked:
+#   Operating system   Ubuntu version; warns on other distros
+#   Base tools         curl, jq, flock, sha256sum, openssl, rsync
+#   Java               >= JAVA_MIN_VERSION; searches /usr/lib/jvm if the default is too old
+#   Resources          CPU cores, RAM, free disk space
+#   Email              MAIL_TO set; SMTP_URL reachable via TCP connect (no auth)
+#   Network/firewall   port 4001 listening; ufw rules; iptables/ip6tables:
+#                        - unconditional ACCEPT rule (overrides DROP policy)
+#                        - INPUT policy not DROP
+#                        - tcp/4001 and udp/4001 open to all sources
+#                        - tcp/80 and tcp/443 open to all sources (when PUBLIC_DOMAIN is set)
+#                        - source-restricted rules reported separately from missing rules
+#   nginx              installed (when PUBLIC_DOMAIN is set)
+#
+# Exit code: 0 if all hard requirements are met, 1 if any FAIL.
 set -euo pipefail
 SCRIPT_NAME=check-requirements
 # shellcheck source=../lib/common.sh
@@ -15,7 +40,7 @@ while (($#)); do
     --install)       DO_INSTALL=1 ;;
     --fix-firewall)  FIX_FIREWALL=1 ;;
     --skip-firewall) SKIP_FIREWALL=1 ;;
-    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,30p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
   shift

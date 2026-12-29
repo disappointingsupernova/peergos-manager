@@ -1,19 +1,40 @@
 #!/usr/bin/env bash
 # Create or refresh the nginx reverse-proxy site for Peergos (Ubuntu/Debian layout).
-#   sudo setup-nginx.sh              apply (install nginx if missing, render, test, reload)
-#   sudo setup-nginx.sh --dry-run    show what would happen, change nothing
-#   sudo setup-nginx.sh --remove     take the site out again (backed up, nginx reloaded)
-#   --force                          also overwrite a site file this script did not create
 #
-# Needs PUBLIC_DOMAIN in the config (sudo configure.sh). Safe to re-run whenever you like, in
-# particular AFTER you add or renew TLS certificates:
-#   * no certificate yet  -> an HTTP-only placeholder is installed
-#   * certificate present -> the full HTTP->HTTPS redirect + TLS proxy is installed
+# Usage: sudo setup-nginx.sh [--dry-run] [--remove] [--force]
 #
-# Safety nets: the new config is tested with `nginx -t` before it is activated; if nginx
-# rejects it, the previous site file and symlink are restored and nginx is left untouched.
-# Only a file carrying this script's marker is ever overwritten or removed (unless --force).
-# Certificates are never created or modified here.
+# Options:
+#   (none)      apply: install nginx if missing, render the site config, test with
+#               'nginx -t', and reload nginx. Safe to re-run at any time, in particular
+#               after adding or renewing TLS certificates.
+#   --dry-run   print the rendered config without writing or reloading anything
+#   --remove    remove the site and reload nginx. The nginx package and certificates
+#               are left in place. Backed up before removal.
+#   --force     overwrite a site file even if it was not created by this script
+#
+# Requires PUBLIC_DOMAIN to be set in the config:
+#   sudo configure.sh --set PUBLIC_DOMAIN=peergos.example.org
+#
+# Certificate behaviour:
+#   no certificate at NGINX_TLS_CERT   -> HTTP-only placeholder (serves /.well-known
+#                                         for ACME challenges; everything else gets a
+#                                         'certificate not installed yet' page)
+#   certificate present                -> full HTTPS site with HTTP->HTTPS redirect,
+#                                         post-quantum TLS (see TLS_PQ_MODE), HSTS,
+#                                         and proxy to Peergos on PEERGOS_HTTP_PORT
+#   nothing changed since last run     -> 'Site already up to date. Nothing to do.'
+#
+# TLS modes (set TLS_PQ_MODE in the config or via configure.sh):
+#   hybrid-only    TLS 1.3 only, hybrid ML-KEM key exchange (X25519MLKEM768 etc.).
+#                  No classical fallback. Needs nginx with OpenSSL 3.5+.
+#   prefer-hybrid  Hybrid first, classical fallback for older clients.
+#
+# Safety nets:
+#   * new config tested with 'nginx -t' before nginx is reloaded; previous site
+#     restored if the test fails
+#   * only a site file carrying this script's marker is ever overwritten or removed
+#     (unless --force)
+#   * every replaced file is backed up to STATE_DIR/backups/files/
 set -euo pipefail
 SCRIPT_NAME=setup-nginx
 # shellcheck source=../lib/common.sh
@@ -27,7 +48,7 @@ while (($#)); do
     --dry-run) DRY=1 ;;
     --remove) REMOVE=1 ;;
     --force) FORCE=1 ;;
-    -h|--help) sed -n '2,15p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,38p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
   shift

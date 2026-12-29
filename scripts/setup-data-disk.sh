@@ -1,36 +1,44 @@
 #!/usr/bin/env bash
 # Find spare disks and dedicate one to the Peergos data directory (PEERGOS_PATH). Reversible.
-#   sudo setup-data-disk.sh --list      list every disk and why it is or is not spare (read-only)
-#   sudo setup-data-disk.sh             choose a spare disk interactively, then attach it
-#   sudo setup-data-disk.sh --device /dev/disk/by-id/... --confirm sdb
-#                                       attach without prompts (--confirm must match the disk name)
-#   sudo setup-data-disk.sh --dry-run   show what attaching would do, change nothing
-#   sudo setup-data-disk.sh --status    show whether a data disk is attached
-#   sudo setup-data-disk.sh --detach    copy the data back to the system disk and release the disk
 #
-# Encryption (attach only; asked interactively if neither flag is given):
-#   --encrypt                     LUKS2-encrypt the disk; the key file lives on the OS disk
-#   --no-encrypt                  plain ext4, do not ask
-#   --allow-unencrypted-keystore  accept storing the key on an OS disk that is not encrypted
-#   --recovery-passphrase-file F  add a recovery passphrase read from F (unattended use)
+# Usage: sudo setup-data-disk.sh [MODE] [OPTIONS]
 #
-# Other options:
-#   --checksum         verify copies by checksum rather than size and mtime (slower, thorough)
+# Modes:
+#   (none)       choose a spare disk interactively and attach it (ERASES the disk)
+#   --list       list every disk and explain why each is or is not spare (read-only)
+#   --status     show whether a data disk is attached, its encryption state, and free space
+#   --detach     copy the data back to the system disk and release the disk
+#   --grow       expand the partition, LUKS container (if encrypted), and ext4 filesystem
+#                to fill the underlying block device after you have enlarged it in your
+#                hypervisor or storage system. Peergos keeps running throughout.
+#   --dry-run    show what the current mode would do without changing anything
+#
+# Attach options:
+#   --device PATH      use this disk instead of the interactive picker
+#                      (use a stable /dev/disk/by-id/... path for scripts)
+#   --confirm NAME     confirm the disk name non-interactively (must match, e.g. sdb)
+#   --encrypt          LUKS2-encrypt the disk; key file stored on the OS disk
+#   --no-encrypt       plain ext4, skip the encryption question
+#   --allow-unencrypted-keystore
+#                      accept storing the LUKS key on an OS disk that is not encrypted
+#   --recovery-passphrase-file FILE
+#                      read the LUKS recovery passphrase from FILE (for unattended runs)
+#   --checksum         verify the data copy by file checksum rather than size+mtime (slower)
 #   --allow-removable  also offer removable disks (USB sticks, card readers)
-#   --yes              do not ask before --detach (attach always needs the typed disk name)
 #
-# Attaching ERASES the chosen disk, so only disks that look completely unused are offered:
-# no partitions or partition table, no filesystem / RAID / LVM signature, not mounted,
-# not swap, not held by another device, not read-only, at least 1 GiB.
+# Detach options:
+#   --yes              skip the confirmation prompt
 #
-# Attach, with Peergos stopped:
-#   GPT + one partition -> [LUKS2 + key file + crypttab entry] -> ext4 (label peergos-data)
-#   -> copy the existing data -> verify the copy -> keep the old directory as
-#   PEERGOS_PATH.pre-disk-<timestamp> -> fstab entry by UUID (nofail, so a missing disk never
-#   blocks boot) -> mount -> systemd drop-in with RequiresMountsFor= so Peergos cannot start
-#   on the bare mount point -> start Peergos.
-# Any failure before the end puts everything back as it was (the disk is left formatted).
-# --detach is the way back. It never wipes the disk, and never deletes a key.
+# A disk is only offered for attach when it is completely unused:
+#   no partitions, no partition table, no filesystem/RAID/LVM signature, not mounted,
+#   not swap, not held by another device, not read-only, at least 1 GiB.
+# Attaching ERASES the disk. Confirmation requires typing the disk name (e.g. sdb).
+#
+# Attach sequence (with Peergos stopped):
+#   GPT + partition -> [LUKS2 + key + crypttab] -> ext4 -> copy data -> verify ->
+#   keep old dir as PEERGOS_PATH.pre-disk-TIMESTAMP -> immutable mount point ->
+#   fstab entry (UUID, nofail) -> mount -> systemd RequiresMountsFor= drop-in -> start
+# Any failure before completion undoes every step. --detach is the way back.
 set -euo pipefail
 SCRIPT_NAME=setup-data-disk
 # shellcheck source=../lib/common.sh
@@ -75,7 +83,7 @@ while (($#)); do
     --checksum) CHECKSUM=1 ;;
     --allow-removable) ALLOW_RM=1 ;;
     --yes) YES=1 ;;
-    -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
   shift

@@ -1,7 +1,28 @@
 #!/usr/bin/env bash
-# One-screen health report: service state, versions, TLS, firewall, email reachability.
-#   status.sh           print the report
-#   status.sh --email   also email the report if any warnings are found
+# Comprehensive health report for a running Peergos server.
+#
+# Usage: sudo status.sh [--email]
+#
+# Options:
+#   (none)   print the full report to stdout
+#   --email  also send the warnings list by email if any warnings are found.
+#            Only sends if SMTP is reachable first — a network outage does not cause
+#            a silent failure. Does nothing if email is not configured.
+#
+# Sections:
+#   Service          peergos.service active and enabled
+#   Versions         installed vs latest on GitHub; warns if an update is available
+#   Data             disk usage; data disk mounted (if a dedicated disk is attached)
+#   TLS / nginx      certificate expiry (warns at 14 days), wildcard coverage,
+#                    nginx proxying to a live Peergos port (when PUBLIC_DOMAIN is set)
+#   Firewall         iptables/ip6tables catch-all ACCEPT rule detection
+#   Email            SMTP configured; TCP connect to the SMTP server
+#   Custom checks    any executable scripts in hooks.d/extra-status-checks/
+#                    (output lines starting with '[warn] ' become warnings)
+#   Timers           update-check and status-check timer state and next run time
+#
+# A peergos-status-check.timer runs 'status.sh --email' daily at CHECK_SCHEDULE.
+# It is enabled automatically by install.sh.
 set -uo pipefail
 SCRIPT_NAME=status
 # shellcheck source=../lib/common.sh
@@ -9,7 +30,10 @@ source "$(dirname "${BASH_SOURCE[0]}")/../lib/common.sh"
 load_config
 
 DO_EMAIL=0
-[[ ${1:-} == --email ]] && DO_EMAIL=1
+if [[ ${1:-} == --email ]]; then DO_EMAIL=1
+elif [[ ${1:-} == -h || ${1:-} == --help ]]; then sed -n '2,25p' "$0"; exit 0
+elif [[ -n ${1:-} ]]; then echo "Unknown argument: $1" >&2; exit 1
+fi
 
 # Warnings are collected here; non-empty at the end triggers the email.
 warnings=()

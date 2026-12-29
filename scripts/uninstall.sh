@@ -1,14 +1,29 @@
 #!/usr/bin/env bash
 # Remove peergos-manager from this host. The reverse of install.sh.
-#   sudo uninstall.sh [--dry-run] [--remove-nginx] [--purge-jars] [--purge-config]
-#                     [--purge-data] [--remove-user]
 #
-# Default: stop and disable the service and timer, remove the unit files, and move the
-# installed scripts into $STATE_DIR/backups. Peergos data, jars, config, state and the
-# system user are all LEFT IN PLACE, so re-running install.sh brings everything back.
+# Usage: sudo uninstall.sh [--dry-run] [--remove-nginx] [--purge-jars] [--purge-config]
+#                          [--purge-data] [--remove-user]
 #
-# The --purge-* flags never delete: they RENAME the directory to <name>.removed-<timestamp>
-# so you can rename it back. Delete the renamed directories yourself when you are sure.
+# Default (no flags): stop and disable the service and timers, remove the systemd unit
+# files, and move the installed scripts to STATE_DIR/backups. Everything else is left
+# in place so that re-running install.sh brings the server back exactly as it was.
+#
+# Options:
+#   --dry-run       show what would happen without changing anything
+#   --remove-nginx  remove the nginx site (backed up first) and reload nginx.
+#                   The nginx package and your certificates are left installed.
+#   --purge-jars    rename /opt/peergos out of the way
+#   --purge-config  rename /etc/peergos-manager out of the way (includes hooks.d)
+#   --purge-data    rename /var/lib/peergos out of the way
+#   --remove-user   remove the peergos system user (files are never touched)
+#
+# The --purge-* flags NEVER DELETE. They rename the directory to
+# <name>.removed-<timestamp> and print the mv command that reverses it.
+# Delete the renamed directories yourself with rm -rf once you are certain.
+#
+# Packages installed by apt (Java, nginx, etc.) are never removed.
+# A data disk stays mounted; run setup-data-disk.sh --detach first if you want it released.
+# Runs any scripts in hooks.d/pre-uninstall/ before stopping the service.
 # Safe to run repeatedly; steps that are already done are skipped.
 set -euo pipefail
 SCRIPT_NAME=uninstall
@@ -27,7 +42,7 @@ while (($#)); do
     --purge-config) CONF=1 ;;
     --purge-data) DATA=1 ;;
     --remove-user) USER_RM=1 ;;
-    -h|--help) sed -n '2,11p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
   shift

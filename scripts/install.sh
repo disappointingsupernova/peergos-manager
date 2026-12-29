@@ -1,18 +1,30 @@
 #!/usr/bin/env bash
-# Install / re-install peergos-manager on this host.
-#   sudo ./scripts/install.sh [--no-start] [--no-prompt]
+# Install or re-install peergos-manager on this host. Safe to re-run at any time.
 #
-# Idempotent: every step checks current state first, so re-running changes nothing
-# that is already correct. Specifically:
-#   * an existing config is never overwritten
-#   * scripts/units are only replaced when their content differs, the old copy is kept
-#     under $STATE_DIR/backups
-#   * a running service is NOT restarted by a re-run (you are told if a restart is needed)
-# Reverse everything with scripts/uninstall.sh.
-# First run: creates the config and, on a terminal, runs the configure.sh wizard (email, SMTP,
-# public domain) before installing. Without a terminal (or with --no-prompt) it creates the
-# config and stops so you can edit it, then run this script again.
-# If PUBLIC_DOMAIN is set, the nginx site is set up too (scripts/setup-nginx.sh).
+# Usage: sudo ./scripts/install.sh [--no-start] [--no-prompt]
+#
+# Options:
+#   --no-start    do not start the Peergos service after installing (useful for testing)
+#   --no-prompt   skip the interactive wizard even on a terminal; stop after creating the
+#                 config so you can edit it, then run again
+#
+# What it does:
+#   1. Creates /etc/peergos-manager/peergos-manager.conf from the example (first run only;
+#      an existing config is NEVER overwritten). On a terminal, runs the configure.sh wizard.
+#   2. Runs check-requirements.sh --install to verify and apt-install prerequisites.
+#      Aborts here, before changing anything, if hard requirements cannot be met.
+#   3. Creates the peergos system user and data/install/state directories.
+#   4. Copies scripts to /opt/peergos-manager (only if changed; old copy backed up).
+#   5. Writes systemd units (only if changed; old copy backed up), reloads systemd.
+#   6. Downloads and verifies the latest Peergos.jar via update.sh (no-op if current).
+#   7. Enables and starts the service and both daily timers (update-check, status-check).
+#   8. If PUBLIC_DOMAIN is set: runs setup-nginx.sh, then checks the live Peergos process
+#      cmdline and restarts it automatically if -public-domain is missing.
+#   9. Runs any scripts in /etc/peergos-manager/hooks.d/post-install/.
+#
+# Idempotent: every step checks current state first. Re-running after a git pull picks up
+# changed scripts and units without touching your config or restarting a healthy service.
+# Reverse everything with: sudo scripts/uninstall.sh
 set -euo pipefail
 SCRIPT_NAME=install
 SRC="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +37,7 @@ while (($#)); do
   case "$1" in
     --no-start) START=0 ;;
     --no-prompt) PROMPT=0 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,28p' "$0"; exit 0 ;;
     *) die "Unknown argument: $1" ;;
   esac
   shift
