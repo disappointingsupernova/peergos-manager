@@ -1,5 +1,7 @@
 # peergos-manager
 
+> **Repository:** <https://github.com/disappointingsupernova/peergos-manager>
+
 Bash scripts and systemd units for running a self-hosted [Peergos](https://peergos.org) server on **Ubuntu**.
 
 It will:
@@ -101,7 +103,7 @@ Check everything at any time, without changing anything:
 ## Quick start
 
 ```bash
-git clone <this repository> peergos-manager
+git clone https://github.com/disappointingsupernova/peergos-manager peergos-manager
 cd peergos-manager
 sudo ./scripts/install.sh
 ```
