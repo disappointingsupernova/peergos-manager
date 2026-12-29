@@ -66,29 +66,26 @@ done
 # the log file in PEERGOS_PATH (which may be owned by root from a previous run).
 peergos_cmd() {
   sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-    "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" -log-to-console true "$@" 2>&1 || true
+    "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" "$@" 2>&1 || true
 }
 
 log "Checking available CLI subcommands..."
-toplevel_help="$(peergos_cmd help 2>&1 || peergos_cmd 2>&1 || true)"
+toplevel_help="$(peergos_cmd -help 2>&1 || true)"
 log "Top-level help output:"
 printf '%s\n' "$toplevel_help" | sed 's/^/  /' >&2
 
 # Discover the token generation command by inspecting subcommand help.
-# Print each relevant subcommand's help to the log so failures are diagnosable.
+# Pass -help AFTER the subcommand name to get help without launching the daemon.
 TOKEN_CMD=""
 for sub in quota admin; do
   if printf '%s\n' "$toplevel_help" | grep -qw "$sub"; then
-    sub_help="$(peergos_cmd "$sub" 2>&1 || true)"
-    log "'$sub' subcommand help:"
+    sub_help="$(peergos_cmd "$sub" -help 2>&1 || true)"
+    log "'$sub -help' output:"
     printf '%s\n' "$sub_help" | sed 's/^/  /' >&2
-    # Look for a token-related sub-subcommand
     if printf '%s\n' "$sub_help" | grep -qi 'token'; then
-      # Extract the token subcommand name (e.g. 'token' or 'signup-token')
       token_sub="$(printf '%s\n' "$sub_help" | grep -i 'token' | awk '{print $1}' | head -n1)"
       if [[ -n $token_sub ]]; then
-        # Check if it takes a further argument (e.g. 'token create' vs just 'token')
-        token_sub_help="$(peergos_cmd "$sub" "$token_sub" 2>&1 || true)"
+        token_sub_help="$(peergos_cmd "$sub" "$token_sub" -help 2>&1 || true)"
         if printf '%s\n' "$token_sub_help" | grep -qi 'create'; then
           TOKEN_CMD="$sub $token_sub create"
         else
@@ -103,9 +100,9 @@ done
 
 if [[ -z $TOKEN_CMD ]]; then
   log "Could not identify token generation command from help output."
-  log "Inspect the CLI manually and set TOKEN_CMD in the script:"
-  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar -log-to-console true quota"
-  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar -log-to-console true admin"
+  log "Inspect the CLI manually:"
+  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar quota -help"
+  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar admin -help"
   die "Cannot proceed without knowing the token command. See output above."
 fi
 
@@ -144,7 +141,7 @@ log "Generating single-use signup token..."
 # Run as PEERGOS_USER with -log-to-console true to avoid log file permission issues.
 # shellcheck disable=SC2086
 token_output="$(sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" -log-to-console true $TOKEN_CMD 2>&1)" || {
+  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" $TOKEN_CMD 2>&1)" || {
   log "Token command output: $token_output"
   die "Failed to generate a signup token"
 }
@@ -177,7 +174,7 @@ pipe_pid=$!
 log "Creating account '$USERNAME' via Peergos shell..."
 # shellcheck disable=SC2086
 shell_output="$(sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" -log-to-console true $SHELL_CMD <"$pipe" 2>&1)" || {
+  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" $SHELL_CMD <"$pipe" 2>&1)" || {
   wait "$pipe_pid" 2>/dev/null || true
   # Scrub any accidental password echo from the output before logging.
   safe_output="$(printf '%s\n' "$shell_output" | sed "s/${PASSWORD}/[REDACTED]/g")"
