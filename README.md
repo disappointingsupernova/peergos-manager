@@ -13,7 +13,8 @@ It will:
 - run a daily **health check** and email you only when something needs attention: cert expiry, firewall gaps, SMTP unreachable, service down;
 - check your **iptables/ip6tables** rules and interactively fix missing rules and persist them across reboots;
 - let you update or roll back by hand with one command, with checksum verification, a data backup and automatic rollback if the new version fails to start;
-- let you extend any lifecycle event with **hook scripts** dropped into `/etc/peergos-manager/hooks.d/`.
+- let you extend any lifecycle event with **hook scripts** dropped into `/etc/peergos-manager/hooks.d/`;
+- create a new **administrator account** with a single command, generating a signup token, creating the account and wiring up `-admin-usernames` without ever writing the password to disk.
 
 Two principles run through everything:
 
@@ -753,6 +754,7 @@ The scripts live in `/opt/peergos-manager/scripts/`.
 | Grow the data disk after expanding the underlying storage | `sudo setup-data-disk.sh --grow` |
 | Move the data back to the system disk | `sudo setup-data-disk.sh --detach` |
 | Restart Peergos | `sudo systemctl restart peergos` |
+| Create an administrator account | `sudo create-admin.sh` |
 | When is the next update check? | `systemctl list-timers peergos-update-check.timer` |
 | When is the next health check? | `systemctl list-timers peergos-status-check.timer` |
 
@@ -932,6 +934,7 @@ flowchart LR
 | `check-updates.sh` | Read-only release check; emails once per new version |
 | `update.sh` | Update, downgrade or roll back |
 | `status.sh` | Comprehensive health report. `--email` sends warnings |
+| `create-admin.sh` | Create a new administrator account: generate a signup token, create the account via the Peergos shell, add `-admin-usernames` to the config and restart |
 | `send-test-email.sh` | Send a test message |
 | `uninstall.sh` | Reverse `install.sh`, non-destructively by default |
 | `run-peergos.sh` | Service entry point, called by systemd |
