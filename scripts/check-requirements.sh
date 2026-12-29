@@ -157,6 +157,23 @@ check_iptables() {
     fi
   }
 
+  # port_open_to_all <port> <proto>  -> 0 if there is an ACCEPT rule for this port with no source restriction
+  port_open_to_all() {
+    local port=$1 proto=$2
+    # -S output for an unrestricted rule looks like:
+    #   -A INPUT -p tcp --dport 4001 -j ACCEPT
+    # A source-restricted rule has -s <ip> between -A INPUT and -j ACCEPT.
+    # We require: ACCEPT, correct proto, correct dport, and NO -s anywhere on the line.
+    grep -qE -- "-A INPUT -p $proto --dport $port -j ACCEPT$" <<<"$rules" ||
+    grep -qE -- "-A INPUT -p $proto -m $proto --dport $port -j ACCEPT$" <<<"$rules"
+  }
+
+  # source_restricted_accept <port> <proto>  -> 0 if only source-restricted ACCEPT rules exist
+  source_restricted_accept() {
+    local port=$1 proto=$2
+    grep -qE -- "-A INPUT .* -p $proto .* --dport $port .* -j ACCEPT" <<<"$rules"
+  }
+
   if grep -qE '^-A INPUT -j ACCEPT$' <<<"$rules"; then
     warn "$cmd: INPUT has an unconditional ACCEPT rule — DROP policy and all rules below it are bypassed. Every port is open."
     warn "      Review and remove it manually: $cmd -L INPUT -n --line-numbers  then  $cmd -D INPUT -j ACCEPT"
@@ -168,23 +185,35 @@ check_iptables() {
     ok "$cmd: INPUT policy is DROP"
   fi
 
-  if ! grep -qE -- "-A INPUT .* -p tcp .* --dport 4001 .* -j ACCEPT" <<<"$rules"; then
-    ask_rule "no ACCEPT rule for tcp/4001 (Peergos P2P)" "$cmd" -A INPUT -p tcp --dport 4001 -j ACCEPT
+  if ! port_open_to_all 4001 tcp; then
+    if source_restricted_accept 4001 tcp; then
+      warn "$cmd: tcp/4001 is only ACCEPT for specific source IPs — Peergos P2P needs it open to all"
+    else
+      ask_rule "no ACCEPT rule for tcp/4001 (Peergos P2P)" "$cmd" -A INPUT -p tcp --dport 4001 -j ACCEPT
+    fi
   else
-    ok "$cmd: tcp/4001 accepted"
+    ok "$cmd: tcp/4001 accepted (all sources)"
   fi
-  if ! grep -qE -- "-A INPUT .* -p udp .* --dport 4001 .* -j ACCEPT" <<<"$rules"; then
-    ask_rule "no ACCEPT rule for udp/4001 (Peergos P2P)" "$cmd" -A INPUT -p udp --dport 4001 -j ACCEPT
+  if ! port_open_to_all 4001 udp; then
+    if source_restricted_accept 4001 udp; then
+      warn "$cmd: udp/4001 is only ACCEPT for specific source IPs — Peergos P2P needs it open to all"
+    else
+      ask_rule "no ACCEPT rule for udp/4001 (Peergos P2P)" "$cmd" -A INPUT -p udp --dport 4001 -j ACCEPT
+    fi
   else
-    ok "$cmd: udp/4001 accepted"
+    ok "$cmd: udp/4001 accepted (all sources)"
   fi
 
   if [[ -n $PUBLIC_DOMAIN ]]; then
     for port in 80 443; do
-      if ! grep -qE -- "-A INPUT .* -p tcp .* --dport $port .* -j ACCEPT" <<<"$rules"; then
-        ask_rule "no ACCEPT rule for tcp/$port (needed for PUBLIC_DOMAIN=$PUBLIC_DOMAIN)" "$cmd" -A INPUT -p tcp --dport "$port" -j ACCEPT
+      if ! port_open_to_all "$port" tcp; then
+        if source_restricted_accept "$port" tcp; then
+          warn "$cmd: tcp/$port is only ACCEPT for specific source IPs — nginx needs it open to all (needed for PUBLIC_DOMAIN=$PUBLIC_DOMAIN)"
+        else
+          ask_rule "no ACCEPT rule for tcp/$port (needed for PUBLIC_DOMAIN=$PUBLIC_DOMAIN)" "$cmd" -A INPUT -p tcp --dport "$port" -j ACCEPT
+        fi
       else
-        ok "$cmd: tcp/$port accepted"
+        ok "$cmd: tcp/$port accepted (all sources)"
       fi
     done
   fi
