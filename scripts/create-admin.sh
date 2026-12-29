@@ -83,11 +83,13 @@ for sub in quota admin; do
     log "'$sub -help' output:"
     printf '%s\n' "$sub_help" | sed 's/^/  /' >&2
     if printf '%s\n' "$sub_help" | grep -qi 'token'; then
-      token_sub="$(printf '%s\n' "$sub_help" | grep -i 'token' | awk '{print $1}' | head -n1)"
+      token_sub="$(printf '%s\n' "$sub_help" | grep -i 'token' | awk '{print $1}' | tr -d ':' | head -n1)"
       if [[ -n $token_sub ]]; then
         token_sub_help="$(peergos_cmd "$sub" "$token_sub" -help 2>&1 || true)"
         if printf '%s\n' "$token_sub_help" | grep -qi 'create'; then
-          TOKEN_CMD="$sub $token_sub create"
+          # Extract the create subcommand name, stripping any trailing colon
+          create_sub="$(printf '%s\n' "$token_sub_help" | grep -i 'create' | awk '{print $1}' | tr -d ':' | head -n1)"
+          TOKEN_CMD="$sub $token_sub $create_sub"
         else
           TOKEN_CMD="$sub $token_sub"
         fi
@@ -154,16 +156,18 @@ log "Token generated."
 
 # ------------------------------------------------------------------ create the account
 
-# Feed credentials via a named pipe so they never appear in /proc/<pid>/cmdline,
-# the journal, or any shell history. The pipe is in a tmpdir that is cleaned up on exit.
+# The Peergos shell prompts in order: server address, username, password, password-confirm, token.
+# Feed them via a named pipe so they never appear in process arguments or the journal.
 tmpdir="$(mktemp -d)"
 trap 'rm -rf "$tmpdir"; PASSWORD=""' EXIT
 pipe="$tmpdir/peergos-input"
 mkfifo -m 600 "$pipe"
 
-# The Peergos shell 'useradd' command reads: username, password, password-confirm, token.
-# Write them to the pipe in a background subshell so the main shell can launch Peergos.
+SERVER_URL="http://localhost:$PEERGOS_HTTP_PORT"
+log "Using server: $SERVER_URL"
+
 {
+  printf '%s\n' "$SERVER_URL"
   printf '%s\n' "$USERNAME"
   printf '%s\n' "$PASSWORD"
   printf '%s\n' "$PASSWORD"
