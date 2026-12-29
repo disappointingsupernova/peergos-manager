@@ -122,6 +122,7 @@ apply() { # <version>
   [[ -L $INSTALL_DIR/Peergos.jar ]] && prev_jar="$(readlink -f "$INSTALL_DIR/Peergos.jar")"
 
   if ((was_active)); then log "Stopping $SERVICE_NAME"; systemctl stop "$SERVICE_NAME"; STOPPED=1; fi
+  run_hooks pre-update FROM_VERSION="$current" TO_VERSION="$ver"
   backup_data "$current"
   switch_to "$jar" "$ver"; SWITCHED=1
 
@@ -145,6 +146,7 @@ apply() { # <version>
       fi
       DONE=1
       msg+=" Logs: journalctl -u $SERVICE_NAME -e"
+      run_hooks on-rollback FROM_VERSION="$ver" ROLLED_BACK_TO="$current"
       mail_configured && send_mail "Change to $ver FAILED" "$msg" || true
       die "$msg"
     fi
@@ -201,3 +203,5 @@ done
 if systemctl is-active --quiet "$SERVICE_NAME" 2>/dev/null && mail_configured; then
   send_mail "Now running $new_version" "Peergos on $(hostname) changed from $current to $new_version and is running." || true
 fi
+
+run_hooks post-update FROM_VERSION="$current" TO_VERSION="$new_version"

@@ -45,6 +45,8 @@ set_aside() { # <path>  rename to <path>.removed-<ts> (reversible)
 
 [[ -d $STATE_DIR ]] && acquire_lock
 
+run_hooks pre-uninstall
+
 units=("$SERVICE_NAME-status-check.timer" "$SERVICE_NAME-status-check.service" "$SERVICE_NAME-update-check.timer" "$SERVICE_NAME-update-check.service" "$SERVICE_NAME.service")
 
 for u in "$SERVICE_NAME-status-check.timer" "$SERVICE_NAME-update-check.timer" "$SERVICE_NAME.service"; do

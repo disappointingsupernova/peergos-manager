@@ -63,6 +63,12 @@ install -d -m 700 "$STATE_DIR" "$STATE_DIR/backups"
 chown "root:$PEERGOS_USER" "$CONFIG_FILE"
 chmod 640 "$CONFIG_FILE"   # may contain SMTP credentials
 
+# Hooks directory: create subdirs if missing, never remove existing hooks.
+for _hook_dir in post-install pre-update post-update on-rollback extra-status-checks pre-uninstall; do
+  install -d -m 755 "/etc/peergos-manager/hooks.d/$_hook_dir"
+done
+unset _hook_dir
+
 # 4. Scripts: stage, compare, swap. The previous copy is kept as a backup.
 if [[ $SRC != "$MANAGER_DIR" ]]; then
   stage="$MANAGER_DIR.new"
@@ -153,6 +159,8 @@ fi
 if ! mail_configured; then
   log "NOTE: email is not configured, so you will not be told about new releases. Run: sudo $MANAGER_DIR/scripts/configure.sh"
 fi
+
+run_hooks post-install
 
 cat <<EOF
 

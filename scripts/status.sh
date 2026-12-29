@@ -118,6 +118,25 @@ else
   warn_collect "email not configured — you will not receive update or health notices. Run: sudo configure.sh"
 fi
 
+# ---------- custom checks (hooks) ----------
+hook_dir="/etc/peergos-manager/hooks.d/extra-status-checks"
+if [[ -d $hook_dir ]]; then
+  echo "Custom checks"
+  for _hook in "$hook_dir"/*; do
+    [[ -f $_hook && -x $_hook ]] || continue
+    # Capture output; lines starting with '[warn]' are added to the warnings array.
+    while IFS= read -r _line; do
+      printf '  %s\n' "$_line"
+      [[ $_line == '[warn]'* ]] && warnings+=("${_line#'[warn] '}")
+    done < <(PEERGOS_MANAGER_CONF="$CONFIG_FILE" HOOK_NAME=extra-status-checks \
+               SERVICE_NAME="$SERVICE_NAME" PEERGOS_PATH="$PEERGOS_PATH" \
+               INSTALL_DIR="$INSTALL_DIR" MANAGER_DIR="$MANAGER_DIR" \
+               STATE_DIR="$STATE_DIR" PUBLIC_DOMAIN="$PUBLIC_DOMAIN" \
+               "$_hook" 2>&1 || true)
+  done
+  unset _hook _line
+fi
+
 # ---------- timers ----------
 echo "Timers"
 ok "update-check: $(systemctl is-active "$SERVICE_NAME-update-check.timer" 2>/dev/null || true); next: $(systemctl list-timers "$SERVICE_NAME-update-check.timer" --no-legend 2>/dev/null | awk '{print $1, $2}')"

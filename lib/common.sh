@@ -271,6 +271,38 @@ send_mail() {
   log "Email sent to $MAIL_TO"
 }
 
+# ---------- hooks ----------
+
+# run_hooks <hook-name> [extra-env-var=value ...]
+# Runs all executables in /etc/peergos-manager/hooks.d/<hook-name>/ in sorted order.
+# Each hook receives the full config as environment and any extra variables passed here.
+# A failing hook is logged but never aborts the caller.
+# Available hooks: post-install, pre-update, post-update, on-rollback, extra-status-checks, pre-uninstall
+run_hooks() {
+  local hook=$1; shift
+  local hook_dir="/etc/peergos-manager/hooks.d/$hook"
+  [[ -d $hook_dir ]] || return 0
+  local f
+  for f in "$hook_dir"/*; do
+    [[ -f $f && -x $f ]] || continue
+    log "Running hook: $f"
+    if env "$@" \
+         PEERGOS_MANAGER_CONF="$CONFIG_FILE" \
+         HOOK_NAME="$hook" \
+         SERVICE_NAME="$SERVICE_NAME" \
+         PEERGOS_PATH="$PEERGOS_PATH" \
+         INSTALL_DIR="$INSTALL_DIR" \
+         MANAGER_DIR="$MANAGER_DIR" \
+         STATE_DIR="$STATE_DIR" \
+         PUBLIC_DOMAIN="$PUBLIC_DOMAIN" \
+         "$f"; then
+      log "Hook $f: ok"
+    else
+      log "Hook $f: FAILED (exit $?) — continuing"
+    fi
+  done
+}
+
 # ---------- locking ----------
 
 # Only one manager task at a time (update vs. update check).
