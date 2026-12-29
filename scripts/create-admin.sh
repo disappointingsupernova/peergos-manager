@@ -108,9 +108,16 @@ if [[ -z $TOKEN_CMD ]]; then
   die "Cannot proceed without knowing the token command. See output above."
 fi
 
-# Discover the account creation command.
+# Discover the account creation command and print its help.
 SHELL_CMD="shell useradd"
-if ! printf '%s\n' "$toplevel_help" | grep -qw 'shell'; then
+if printf '%s\n' "$toplevel_help" | grep -qw 'shell'; then
+  shell_help="$(peergos_cmd shell -help 2>&1 || true)"
+  log "'shell -help' output:"
+  printf '%s\n' "$shell_help" | sed 's/^/  /' >&2
+  useradd_help="$(peergos_cmd shell useradd -help 2>&1 || true)"
+  log "'shell useradd -help' output:"
+  printf '%s\n' "$useradd_help" | sed 's/^/  /' >&2
+else
   log "WARNING: 'shell' not found in top-level help. Will attempt '$SHELL_CMD' anyway."
 fi
 
@@ -163,7 +170,7 @@ trap 'rm -rf "$tmpdir"; PASSWORD=""' EXIT
 pipe="$tmpdir/peergos-input"
 mkfifo -m 600 "$pipe"
 
-SERVER_URL="http://localhost:$PEERGOS_HTTP_PORT"
+SERVER_URL="http://127.0.0.1:$PEERGOS_HTTP_PORT"
 log "Using server: $SERVER_URL"
 
 {
