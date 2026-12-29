@@ -62,27 +62,44 @@ toplevel_help="$(peergos_cmd help 2>&1 || peergos_cmd 2>&1 || true)"
 log "Top-level help output:"
 printf '%s\n' "$toplevel_help" | sed 's/^/  /' >&2
 
-# Discover the token generation command. Peergos versions differ:
-#   newer: quota token create
-#   older: QuotaAdmin or similar
+# Discover the token generation command by inspecting subcommand help.
+# Print each relevant subcommand's help to the log so failures are diagnosable.
 TOKEN_CMD=""
-if printf '%s\n' "$toplevel_help" | grep -qi 'quota'; then
-  quota_help="$(peergos_cmd quota 2>&1 || true)"
-  if printf '%s\n' "$quota_help" | grep -qi 'token'; then
-    TOKEN_CMD="quota token create"
-    log "Token command: $TOKEN_CMD"
+for sub in quota admin; do
+  if printf '%s\n' "$toplevel_help" | grep -qw "$sub"; then
+    sub_help="$(peergos_cmd "$sub" 2>&1 || true)"
+    log "'$sub' subcommand help:"
+    printf '%s\n' "$sub_help" | sed 's/^/  /' >&2
+    # Look for a token-related sub-subcommand
+    if printf '%s\n' "$sub_help" | grep -qi 'token'; then
+      # Extract the token subcommand name (e.g. 'token' or 'signup-token')
+      token_sub="$(printf '%s\n' "$sub_help" | grep -i 'token' | awk '{print $1}' | head -n1)"
+      if [[ -n $token_sub ]]; then
+        # Check if it takes a further argument (e.g. 'token create' vs just 'token')
+        token_sub_help="$(peergos_cmd "$sub" "$token_sub" 2>&1 || true)"
+        if printf '%s\n' "$token_sub_help" | grep -qi 'create'; then
+          TOKEN_CMD="$sub $token_sub create"
+        else
+          TOKEN_CMD="$sub $token_sub"
+        fi
+        log "Token command: $TOKEN_CMD"
+        break
+      fi
+    fi
   fi
-fi
+done
+
 if [[ -z $TOKEN_CMD ]]; then
   log "Could not identify token generation command from help output."
-  log "Please check the Peergos CLI manually:"
-  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar -log-to-console true help"
+  log "Inspect the CLI manually and set TOKEN_CMD in the script:"
+  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar -log-to-console true quota"
+  log "  sudo -u $PEERGOS_USER PEERGOS_PATH=$PEERGOS_PATH $JAVA_BIN -jar $INSTALL_DIR/Peergos.jar -log-to-console true admin"
   die "Cannot proceed without knowing the token command. See output above."
 fi
 
 # Discover the account creation command.
 SHELL_CMD="shell useradd"
-if ! printf '%s\n' "$toplevel_help" | grep -qiE 'shell|useradd'; then
+if ! printf '%s\n' "$toplevel_help" | grep -qw 'shell'; then
   log "WARNING: 'shell' not found in top-level help. Will attempt '$SHELL_CMD' anyway."
 fi
 
