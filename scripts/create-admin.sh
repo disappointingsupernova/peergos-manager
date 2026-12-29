@@ -10,15 +10,17 @@
 # What it does:
 #   1. Verifies the Peergos service is running and the JAR is present.
 #   2. Checks the installed version's CLI help to confirm command availability.
-#   3. Prompts for the new username and password (password never written anywhere).
+#   3. Prompts for the new username only (Peergos generates the password).
 #   4. Generates a single-use signup token via 'quota token create', run as PEERGOS_USER.
-#   5. Creates the account via the Peergos 'shell' command, feeding credentials via stdin
-#      through a named pipe so they never appear in process arguments or the journal.
+#   5. Creates the account via the Peergos 'shell useradd' command using a co-process:
+#      two named pipes allow line-by-line interaction. The generated password is captured
+#      from the shell output and fed back as confirmation without ever touching disk.
 #   6. Backs up the peergos-manager config, then adds the new username to
 #      -admin-usernames in PEERGOS_ARGS, preserving any existing administrators.
 #   7. Restarts the Peergos service and waits for it to come back up.
 #   8. Verifies the service is healthy and the -admin-usernames flag is live in the
 #      running process.
+#   9. Prints the generated password — save it, it cannot be recovered from the server.
 #
 # Nothing is changed if any step fails before the config is written.
 # Existing users, storage quotas, encryption keys and stored data are never touched.
@@ -130,17 +132,6 @@ fi
 [[ $USERNAME =~ ^[a-z][a-z0-9_-]{0,29}$ ]] ||
   die "Username must start with a lowercase letter and contain only a-z, 0-9, _ or - (max 30 chars)"
 
-# Read the password twice without echoing. Never stored, never passed as an argument.
-PASSWORD="" PASSWORD2=""
-while true; do
-  read -rsp "Password for $USERNAME: " PASSWORD; echo
-  [[ ${#PASSWORD} -ge 8 ]] || { echo "  Password must be at least 8 characters."; continue; }
-  read -rsp "Repeat password: " PASSWORD2; echo
-  [[ $PASSWORD == "$PASSWORD2" ]] && break
-  echo "  Passwords did not match. Try again."
-done
-PASSWORD2=""  # clear immediately
-
 log "Creating administrator account '$USERNAME'."
 ((DRY)) && { log "DRY RUN: would create account, add to -admin-usernames, restart service."; exit 0; }
 
@@ -163,42 +154,78 @@ log "Token generated."
 
 # ------------------------------------------------------------------ create the account
 
-# The Peergos shell prompts in order: server address, username, password, password-confirm, token.
-# Feed them via a named pipe so they never appear in process arguments or the journal.
+# The Peergos shell useradd prompts in order:
+#   1. "Enter Server address" -> server URL
+#   2. "Enter username"       -> username
+#   3. Prints "Generated password: <words>" (we cannot supply our own)
+#   4. "Re-enter password"    -> the generated password fed back
+# We use two named pipes to interact with the process line by line,
+# capture the generated password, and feed it back as confirmation.
+
 tmpdir="$(mktemp -d)"
-trap 'rm -rf "$tmpdir"; PASSWORD=""' EXIT
-pipe="$tmpdir/peergos-input"
-mkfifo -m 600 "$pipe"
+trap 'rm -rf "$tmpdir"' EXIT
+
+in_pipe="$tmpdir/in"
+out_pipe="$tmpdir/out"
+mkfifo -m 600 "$in_pipe" "$out_pipe"
 
 SERVER_URL="http://127.0.0.1:$PEERGOS_HTTP_PORT"
 log "Using server: $SERVER_URL"
-
-{
-  printf '%s\n' "$SERVER_URL"
-  printf '%s\n' "$USERNAME"
-  printf '%s\n' "$PASSWORD"
-  printf '%s\n' "$PASSWORD"
-  printf '%s\n' "$token"
-} >"$pipe" &
-pipe_pid=$!
-
 log "Creating account '$USERNAME' via Peergos shell..."
-# shellcheck disable=SC2086
-shell_output="$(sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
-  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" $SHELL_CMD <"$pipe" 2>&1)" || {
-  wait "$pipe_pid" 2>/dev/null || true
-  # Scrub any accidental password echo from the output before logging.
-  safe_output="$(printf '%s\n' "$shell_output" | sed "s/${PASSWORD}/[REDACTED]/g")"
-  log "shell useradd output: $safe_output"
-  die "Account creation failed"
-}
-wait "$pipe_pid" 2>/dev/null || true
-PASSWORD=""  # clear as soon as we no longer need it
 
-# Confirm the account appears in the output.
-if ! printf '%s\n' "$shell_output" | grep -qi "success\|created\|$USERNAME"; then
-  safe_output="$(printf '%s\n' "$shell_output" | sed "s/${PASSWORD}/[REDACTED]/g" 2>/dev/null || printf '%s\n' "$shell_output")"
-  log "Unexpected shell output: $safe_output"
+# Launch the shell in the background
+# shellcheck disable=SC2086
+sudo -u "$PEERGOS_USER" PEERGOS_PATH="$PEERGOS_PATH" \
+  "$JAVA_BIN" -jar "$INSTALL_DIR/Peergos.jar" $SHELL_CMD \
+  <"$in_pipe" >"$out_pipe" 2>&1 &
+shell_pid=$!
+
+# Open in_pipe for writing (keeps it open so the process doesn't get EOF prematurely)
+exec 8>"$in_pipe"
+
+GENERATED_PASSWORD=""
+shell_output=""
+
+# Read output line by line, responding to each prompt
+while IFS= read -r line; do
+  shell_output+="$line"$'\n'
+  case "$line" in
+    *"Generated password:"*)
+      GENERATED_PASSWORD="${line##*Generated password:}"
+      GENERATED_PASSWORD="${GENERATED_PASSWORD## }"
+      log "Shell generated a password (will be shown at the end)."
+      ;;
+    *"Enter Server address"*)
+      printf '%s\n' "$SERVER_URL" >&8
+      ;;
+    *"Enter username"*)
+      printf '%s\n' "$USERNAME" >&8
+      ;;
+    *"Re-enter password"*|*"Confirm password"*)
+      [[ -n $GENERATED_PASSWORD ]] || {
+        exec 8>&-; wait "$shell_pid" 2>/dev/null || true
+        die "Shell asked to re-enter password but generated password was not captured"
+      }
+      printf '%s\n' "$GENERATED_PASSWORD" >&8
+      exec 8>&-   # close stdin so the process can finish
+      ;;
+    *"Enter token"*|*"signup token"*)
+      printf '%s\n' "$token" >&8
+      ;;
+  esac
+done <"$out_pipe"
+
+wait "$shell_pid" 2>/dev/null || true
+exec 8>&- 2>/dev/null || true
+
+[[ -n $GENERATED_PASSWORD ]] ||
+  die "Could not capture the generated password. Shell output:\n$shell_output"
+
+# Confirm success
+if ! printf '%s\n' "$shell_output" | grep -qiE 'success|created|registered|welcome|done'; then
+  safe_output="$(printf '%s\n' "$shell_output" | grep -viE 'password|token')"
+  log "Shell output (sensitive lines hidden):"
+  printf '%s\n' "$safe_output" | sed 's/^/  /' >&2
   die "Account creation may have failed — check the output above"
 fi
 log "Account '$USERNAME' created."
@@ -272,9 +299,11 @@ cat >&2 <<EOF
 
 Done.
   Account:        $USERNAME
+  Password:       $GENERATED_PASSWORD
   Administrator:  yes (-admin-usernames $new_admins)
   Service:        $(systemctl is-active "$SERVICE_NAME" 2>/dev/null || true)
 
+Save the password somewhere safe — it cannot be recovered from this server.
 To verify:
   journalctl -u $SERVICE_NAME | grep -i admin
   sudo $MANAGER_DIR/scripts/status.sh
