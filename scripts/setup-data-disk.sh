@@ -64,6 +64,7 @@ while (($#)); do
     --list) MODE=list ;;
     --status) MODE=status ;;
     --detach) MODE=detach ;;
+    --grow) MODE=grow ;;
     --dry-run) DRY=1 ;;
     --device) DEVICE="${2:?--device needs a path}"; shift ;;
     --confirm) CONFIRM="${2:?--confirm needs the disk name}"; shift ;;
@@ -732,9 +733,100 @@ EOF
   log "The disk (filesystem UUID $DUUID) was not wiped and still holds a copy. To reuse it as a fresh data disk: sudo wipefs -a <disk>, then run this script again."
 }
 
+# ---- grow
+# Expands the partition, optional LUKS container, and ext4 filesystem to fill the
+# underlying block device after it has been enlarged externally (hypervisor resize,
+# larger replacement disk). Peergos keeps running throughout — ext4 online resize
+# is safe on a mounted filesystem.
+do_grow() {
+  need_tools lsblk blkid findmnt growpart resize2fs
+
+  local uuid; uuid="$(attached_uuid)"
+  [[ -n $uuid ]] || die "No data disk is attached. Nothing to grow."
+  [[ "$(mounted_uuid)" == "$uuid" ]] || die "The data disk (UUID $uuid) is not mounted at $PEERGOS_PATH. Connect it and run: sudo mount $PEERGOS_PATH"
+
+  local encrypted; encrypted="$(state_get ENCRYPTED)"
+  [[ $encrypted == 1 ]] && need_tools cryptsetup
+
+  # Work out the device chain: whole disk -> partition -> [mapper] -> filesystem
+  local fsdev; fsdev="$(mounted_source)"
+  [[ -n $fsdev && -b $fsdev ]] || die "Cannot determine the block device mounted at $PEERGOS_PATH"
+
+  # The partition is either fsdev itself (plain) or the backing device of the dm device (LUKS).
+  local part disk
+  if [[ $encrypted == 1 ]]; then
+    local mapper; mapper="$(state_get MAPPER)"
+    part="$(cryptsetup status "$mapper" 2>/dev/null | awk '/device:/ {print $2}')" \
+      || die "Cannot determine the partition backing /dev/mapper/$mapper"
+  else
+    part="$fsdev"
+  fi
+  [[ -b $part ]] || die "Partition $part is not a block device"
+
+  # The whole disk is the parent of the partition.
+  disk="$(lsblk -nrpo PKNAME "$part" 2>/dev/null | head -n1)"
+  [[ -n $disk && -b /dev/$disk ]] || die "Cannot determine the parent disk of $part"
+  disk="/dev/$disk"
+
+  local partnr; partnr="$(lsblk -nrpo MAJ:MIN "$part" | cut -d: -f2)"
+  # growpart needs the partition number, not the minor number — get it from the name.
+  partnr="${part##*[!0-9]}"
+  [[ $partnr =~ ^[0-9]+$ ]] || die "Cannot determine partition number from $part"
+
+  local disk_size part_size fs_size avail_before avail_after
+  disk_size="$(lsblk -nrbo SIZE "$disk" 2>/dev/null | head -n1)"
+  part_size="$(lsblk -nrbo SIZE "$part" 2>/dev/null | head -n1)"
+  fs_size="$(df -B1 --output=size "$PEERGOS_PATH" | tail -n1 | tr -d ' ')"
+  avail_before="$(df -B1 --output=avail "$PEERGOS_PATH" | tail -n1 | tr -d ' ')"
+
+  log "Disk:      $disk  ($(human "$disk_size"))"
+  log "Partition: $part  ($(human "$part_size"))"
+  if [[ $encrypted == 1 ]]; then
+    log "LUKS:      /dev/mapper/$(state_get MAPPER)"
+  fi
+  log "Filesystem: ext4 at $PEERGOS_PATH  ($(human "$fs_size") total, $(human "$avail_before") free)"
+
+  if ((disk_size <= part_size + 1024*1024)); then
+    log "The partition already fills the disk. Nothing to do."
+    log "If you have just resized the disk in your hypervisor, the OS may need a rescan first:"
+    log "  echo 1 | sudo tee /sys/class/block/$(basename "$disk")/device/rescan"
+    exit 0
+  fi
+
+  log "$(human $((disk_size - part_size))) of unallocated space available on $disk"
+
+  if ((DRY)); then
+    log "DRY RUN: would run:"
+    log "  growpart $disk $partnr"
+    [[ $encrypted == 1 ]] && log "  cryptsetup resize $(state_get MAPPER)"
+    log "  resize2fs $fsdev"
+    exit 0
+  fi
+
+  # 1. Grow the partition to fill the disk.
+  log "Growing partition $part to fill $disk"
+  growpart "$disk" "$partnr" || true   # growpart exits 1 if already full, which we checked above
+  udevadm settle 2>/dev/null || true
+
+  # 2. Grow the LUKS container if encrypted.
+  if [[ $encrypted == 1 ]]; then
+    local mapper; mapper="$(state_get MAPPER)"
+    log "Resizing LUKS container /dev/mapper/$mapper"
+    cryptsetup resize "$mapper"
+  fi
+
+  # 3. Grow the ext4 filesystem online (no unmount needed).
+  log "Resizing ext4 filesystem at $PEERGOS_PATH (online, Peergos keeps running)"
+  resize2fs "$fsdev"
+
+  avail_after="$(df -B1 --output=avail "$PEERGOS_PATH" | tail -n1 | tr -d ' ')"
+  log "Done. Free space: $(human "$avail_before") -> $(human "$avail_after") at $PEERGOS_PATH"
+}
+
 case "$MODE" in
   list) do_list ;;
   status) do_status ;;
   attach) do_attach ;;
   detach) do_detach ;;
+  grow) do_grow ;;
 esac
